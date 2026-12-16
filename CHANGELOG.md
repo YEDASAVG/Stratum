@@ -5,6 +5,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-16
+
+Local-first release: Ollama by default, prebuilt images for amd64 and arm64, and a dashboard that works from any machine.
+
 ### Upgrading from 0.1
 - Ollama is now the default LLM provider. If your `.env` has a `GROQ_API_KEY` but no `LLM_PROVIDER` line, Stratum switches to Ollama: add `LLM_PROVIDER=groq` to keep using Groq. `./setup.sh` and the API log a warning in that case. A `.env` made by the 0.1 `./setup.sh` already has `LLM_PROVIDER` set and is not affected.
 
@@ -73,5 +77,6 @@ First tagged release. It covers everything built since February 2026, plus a mai
 - The test suite passes on a fresh clone ([#5](https://github.com/YEDASAVG/Stratum/pull/5)).
 - The `logai` database is created on first run, and the default Groq model is no longer a retired one ([#3](https://github.com/YEDASAVG/Stratum/pull/3)).
 
-[Unreleased]: https://github.com/YEDASAVG/Stratum/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/YEDASAVG/Stratum/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/YEDASAVG/Stratum/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/YEDASAVG/Stratum/releases/tag/v0.1.0

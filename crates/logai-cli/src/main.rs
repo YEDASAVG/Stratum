@@ -11,8 +11,8 @@ const DEFAULT_API_URL: &str = "http://localhost:3000";
 
 #[derive(Parser)]
 #[command(name = "logai")]
-#[command(author = "LogAI Team")]
-#[command(version = "0.1.0")]
+#[command(author = "Stratum contributors")]
+#[command(version)]
 #[command(about = "AI-Powered Log Analysis CLI", long_about = None)]
 struct Cli {
     /// API server URL
