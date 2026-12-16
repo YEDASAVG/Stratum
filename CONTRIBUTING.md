@@ -13,6 +13,14 @@ cargo test --workspace
 
 To run the full stack locally, use `./setup.sh` (Docker Compose). See the README for Ollama (the default) or Groq setup.
 
+`setup.sh` and `docker compose up` run the published images from GHCR, not your local code. To run your changes in Docker, build the images from source with the override file:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
+```
+
+If you have a local `docker-compose.override.yml`, add `-f docker-compose.override.yml` at the end: Compose only picks it up on its own when no `-f` is given. Dependency builds are cached, so rebuilding after a code change only recompiles Stratum's own crates.
+
 ## Before you open a pull request
 
 CI runs these, so running them first saves a round trip:
@@ -40,6 +48,10 @@ Parsers live in `crates/logai-core/src/parser/`. A new parser needs:
 2. Registration via `parser_registry.register(...)` in `crates/logai-api/src/main.rs` (and listing the new format in the CLI `--format` help text in `crates/logai-cli/src/main.rs`).
 3. Tests with a few real-looking sample lines. Small synthetic fixtures can go in
    `crates/logai-core/tests/fixtures/`. Please never commit real logs with private data.
+
+## Releases
+
+Maintainers: see [RELEASING.md](RELEASING.md) for the release checklist (tag only a green commit on `main`, and make new GHCR packages public after the first release).
 
 ## Good places to start
 

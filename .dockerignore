@@ -1,7 +1,16 @@
 # Build artifacts
 target/
+**/target/
 .git/
 .gitignore
+
+# Not needed inside the image. Keeping them out means editing a workflow,
+# script or Compose file does not invalidate the Rust build cache.
+.github/
+.claude/
+*.sh
+docker-compose*.yml
+Dockerfile
 
 # IDE
 .vscode/
