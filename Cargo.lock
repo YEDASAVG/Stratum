@@ -2178,7 +2178,7 @@ checksum = "5e5032e24019045c762d3c0f28f5b6b8bbf38563a65908389bf7978758920897"
 
 [[package]]
 name = "logai-anomaly"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "clickhouse",
@@ -2197,7 +2197,7 @@ dependencies = [
 
 [[package]]
 name = "logai-api"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-nats",
  "axum 0.8.8",
@@ -2218,7 +2218,7 @@ dependencies = [
 
 [[package]]
 name = "logai-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "clap",
@@ -2238,7 +2238,7 @@ dependencies = [
 
 [[package]]
 name = "logai-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "criterion",
@@ -2250,7 +2250,7 @@ dependencies = [
 
 [[package]]
 name = "logai-rag"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2268,7 +2268,7 @@ dependencies = [
 
 [[package]]
 name = "logai-worker"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-nats",
  "clickhouse",
