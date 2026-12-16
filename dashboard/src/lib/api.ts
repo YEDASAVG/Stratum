@@ -84,6 +84,12 @@ export interface Stats {
   storage_mb: number
   /** Active LLM, for example "ollama • llama3.2:3b". Missing on older APIs. */
   llm_provider?: string
+  /** "lite" or "full". Missing on older APIs (which are always Full). */
+  mode?: string
+  /** Log storage backend, for example "clickhouse" or "sqlite". Missing on older APIs. */
+  log_backend?: string
+  /** Vector storage backend, for example "qdrant" or "sqlite-vec". Missing on older APIs. */
+  vector_backend?: string
 }
 
 export async function fetchLogs(params?: {

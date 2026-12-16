@@ -54,4 +54,27 @@ jobs:
           cache-dependency-path: dashboard/pnpm-lock.yaml
       - run: pnpm install --frozen-lockfile
       - run: pnpm lint
-      - run: pnpm build
+      - name: Check that every route file is .tsx or .jsx
+        # The static build (Lite) only treats .tsx/.jsx files as routes, so a
+        # .ts/.js page, layout or special file would silently go missing there.
+        # The API proxy is the one intended exception.
+        run: |
+          bad=$(find src/app -type f \( -name '*.ts' -o -name '*.js' \) ! -path 'src/app/api/\[...path\]/route.ts')
+          if [ -n "$bad" ]; then
+            echo "::error::Only .tsx/.jsx files may live in src/app (except api/[...path]/route.ts):"
+            echo "$bad"
+            exit 1
+          fi
+      - name: Build (standalone, Full)
+        run: pnpm build
+      - name: Build (static export, Lite)
+        run: pnpm build:static
+      - name: Check static export output
+        run: |
+          for f in index.html logs/index.html chat/index.html anomalies/index.html 404.html; do
+            test -f "out/$f" || { echo "::error::out/$f is missing"; exit 1; }
+          done
+          if [ -e out/api ]; then
+            echo "::error::out/api must not exist in the static export"
+            exit 1
+          fi
