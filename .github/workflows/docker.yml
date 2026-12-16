@@ -1,0 +1,80 @@
+name: Docker images
+
+# Checks that both images still build (linux/amd64 only, nothing is pushed)
+# when a change touches the Dockerfiles, Rust code, dashboard or Compose files.
+#
+# Pushes to main also save the build cache. Pull requests and release builds
+# read it, so a change that only touches the dashboard rebuilds the backend
+# from cache in seconds.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "Dockerfile"
+      - ".dockerignore"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "crates/**"
+      - "config/**"
+      - "dashboard/**"
+      - "docker-compose*.yml"
+      - ".github/workflows/docker.yml"
+  pull_request:
+    paths:
+      - "Dockerfile"
+      - ".dockerignore"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "crates/**"
+      - "config/**"
+      - "dashboard/**"
+      - "docker-compose*.yml"
+      - ".github/workflows/docker.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docker-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  compose:
+    name: Compose files
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+      - name: Validate docker-compose.yml
+        run: docker compose -f docker-compose.yml config -q
+      - name: Validate with the build-from-source override
+        run: docker compose -f docker-compose.yml -f docker-compose.build.yml config -q
+
+  build:
+    name: Build ${{ matrix.image }} (linux/amd64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: stratum
+            context: .
+          - image: stratum-dashboard
+            context: ./dashboard
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: docker/setup-buildx-action@v4
+
+      - name: Build
+        uses: docker/build-push-action@v7
+        with:
+          context: ${{ matrix.context }}
+          platforms: linux/amd64
+          tags: ghcr.io/yedasavg/${{ matrix.image }}:ci
+          outputs: type=cacheonly
+          # Same scope names as release.yml, so tag builds reuse this cache
+          cache-from: type=gha,scope=${{ matrix.image }}-linux-amd64
+          cache-to: ${{ github.event_name == 'push' && format('type=gha,mode=max,scope={0}-linux-amd64', matrix.image) || '' }}

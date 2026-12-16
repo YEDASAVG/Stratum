@@ -131,7 +131,9 @@ check_prereqs() {
 # Start infrastructure
 start_infra() {
     echo -e "${YELLOW}Starting infrastructure services...${NC}"
-    docker compose up -d
+    # Only the infrastructure: the Stratum services run on the host via
+    # ./dev.sh, so their images are not needed here.
+    docker compose up -d nats clickhouse qdrant
     
     echo -e "${YELLOW}Waiting for services to be ready...${NC}"
     sleep 5

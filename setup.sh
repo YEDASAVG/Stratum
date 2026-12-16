@@ -216,16 +216,48 @@ esac
 # Export normalized lowercase provider so docker compose inherits it (shell env overrides .env)
 export LLM_PROVIDER="$ACTIVE_PROVIDER"
 
-echo ""
-echo -e "${YELLOW}Building and starting services (this may take 5-10 minutes on first run)...${NC}"
-echo ""
+# Prebuilt images come from GHCR (ghcr.io/yedasavg/stratum*). If they cannot be
+# pulled (no network, or no images published for this version yet), build them
+# from source with docker-compose.build.yml instead.
+# Set STRATUM_BUILD_FROM_SOURCE=1 to skip the download and always build.
+build_from_source() {
+    # Compose only loads docker-compose.override.yml by itself when no -f is
+    # given, so pass it along explicitly if there is one.
+    local files=(-f docker-compose.yml -f docker-compose.build.yml)
+    if [ -f docker-compose.override.yml ]; then
+        files+=(-f docker-compose.override.yml)
+    fi
+    echo -e "${YELLOW}Building images from source (this may take 5-10 minutes on first run)...${NC}"
+    echo ""
+    docker compose "${files[@]}" build
+    echo ""
+    echo -e "${YELLOW}Starting services...${NC}"
+    docker compose "${files[@]}" up -d
+}
 
-# Build and start all services
-docker compose build --parallel
+STRATUM_IMAGE_TAG="${STRATUM_VERSION:-$(read_env_var "STRATUM_VERSION" .env)}"
+STRATUM_IMAGE_TAG="${STRATUM_IMAGE_TAG:-latest}"
 
 echo ""
-echo -e "${YELLOW}Starting services...${NC}"
-docker compose up -d
+if [ "${STRATUM_BUILD_FROM_SOURCE:-0}" = "1" ]; then
+    echo -e "${YELLOW}STRATUM_BUILD_FROM_SOURCE=1 is set, skipping the image download.${NC}"
+    build_from_source
+else
+    echo -e "${YELLOW}Downloading prebuilt images (version: ${STRATUM_IMAGE_TAG})...${NC}"
+    echo ""
+    if docker compose pull; then
+        echo ""
+        echo -e "${YELLOW}Starting services...${NC}"
+        docker compose up -d
+    else
+        echo ""
+        echo -e "${YELLOW}! Could not download the prebuilt images for version '${STRATUM_IMAGE_TAG}'.${NC}"
+        echo -e "  Either there is no network access to ghcr.io, or no images are published"
+        echo -e "  for this version yet. Falling back to building from source."
+        echo ""
+        build_from_source
+    fi
+fi
 
 # Wait for services to be healthy
 echo ""

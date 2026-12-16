@@ -48,6 +48,12 @@ RUN pnpm build
 # ============================================
 FROM node:22-alpine AS runner
 
+# Links the image to the repository on GHCR. The release workflow adds the
+# version, revision and creation date on top.
+LABEL org.opencontainers.image.source="https://github.com/YEDASAVG/Stratum" \
+      org.opencontainers.image.description="Stratum web dashboard" \
+      org.opencontainers.image.licenses="Apache-2.0"
+
 WORKDIR /app
 
 ENV NODE_ENV=production

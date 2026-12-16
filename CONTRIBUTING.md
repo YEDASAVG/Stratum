@@ -13,6 +13,14 @@ cargo test --workspace
 
 To run the full stack locally, use `./setup.sh` (Docker Compose). See the README for Groq or Ollama setup.
 
+`setup.sh` and `docker compose up` run the published images from GHCR, not your local code. To run your changes in Docker, build the images from source with the override file:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
+```
+
+If you have a local `docker-compose.override.yml`, add `-f docker-compose.override.yml` at the end: Compose only picks it up on its own when no `-f` is given. Dependency builds are cached, so rebuilding after a code change only recompiles Stratum's own crates.
+
 ## Before you open a pull request
 
 CI runs these, so running them first saves a round trip:
