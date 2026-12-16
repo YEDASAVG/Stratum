@@ -1,214 +1,401 @@
-use clickhouse::Client;
-use fastembed::{EmbeddingModel, InitOptions, TextEmbedding};
-use futures::StreamExt;
-use logai_core::LogEntry;
-use qdrant_client::qdrant::{
-    CreateCollectionBuilder, Distance, PointStruct, UpsertPointsBuilder, VectorParamsBuilder,
-};
-use qdrant_client::{Payload, Qdrant};
-use serde_json::json;
-use tracing::{error, info};
+//! Full ingest worker: NATS `logs.ingest` -> `IngestWorker` -> ClickHouse
+//! (logs) and Qdrant (vectors), through the `logai-store-full` backends.
+//!
+//! Same subject, payload, table and collection as v0.2.0, so it runs
+//! against existing data. Startup waits for ClickHouse and Qdrant to come
+//! up; SIGTERM or Ctrl+C stops the subscription and stores what is queued.
 
-const COLLECTION_NAME: &str = "log_embeddings";
-const VECTOR_SIZE: u64 = 384; // all mini LML6V2 output 384 dimensions
+mod config;
+mod feeder;
+
+use std::error::Error;
+use std::future::Future;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_nats::Event;
+use logai_embed::Embedder;
+use logai_pipeline::{
+    CancellationToken, IngestConfig, IngestWorker, LogThrottle, cancel_on_shutdown_signal,
+    ingest_channel, retention_loop,
+};
+use logai_store::{LogStore, StoreError, StoreResult, VectorStore};
+use logai_store_full::{
+    ClickHouseLogStore, DEFAULT_COLLECTION, DEFAULT_DATABASE, QdrantVectorStore, redact_urls,
+};
+use tokio::time::Instant;
+use tracing::{error, info, warn};
+
+use crate::config::Config;
+use crate::feeder::{FeedEnd, Feeder};
+
+/// NATS subject the API publishes to.
+const INGEST_SUBJECT: &str = "logs.ingest";
+/// How often old rows are deleted when `STRATUM_RETENTION_DAYS` is set.
+const RETENTION_EVERY: Duration = Duration::from_secs(3600);
+const STARTUP_RETRY_MAX: Duration = Duration::from_secs(30);
+/// The slow-consumer warning is logged at most this often.
+const SLOW_CONSUMER_LOG_EVERY: Duration = Duration::from_secs(10);
+
+type BoxError = Box<dyn Error + Send + Sync>;
 
 #[tokio::main]
-
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn main() -> Result<(), BoxError> {
     tracing_subscriber::fmt::init();
 
-    let nats_url = std::env::var("NATS_URL").unwrap_or_else(|_| "localhost:4222".to_string());
-    let clickhouse_url =
-        std::env::var("CLICKHOUSE_URL").unwrap_or_else(|_| "http://localhost:8123".to_string());
-    let qdrant_url =
-        std::env::var("QDRANT_URL").unwrap_or_else(|_| "http://localhost:6334".to_string());
+    let config = Config::from_env().map_err(|e| {
+        error!("{e}");
+        e
+    })?;
+    let shutdown = cancel_on_shutdown_signal();
 
-    //connect to NATS
-    info!("Connecting to NATS at {}...", nats_url);
-    let nats = async_nats::connect(&nats_url).await?;
-    info!("Connected to NATS!");
-
-    // connect to clickhouese
-    info!("Connecting to ClickHouse at {}...", clickhouse_url);
-    // A client scoped to `logai` cannot run anything until the database
-    // exists, so bootstrap it with an unscoped client first.
-    Client::default()
-        .with_url(&clickhouse_url)
-        .query("CREATE DATABASE IF NOT EXISTS logai")
-        .execute()
-        .await?;
-
-    let clickhouse = Client::default()
-        .with_url(&clickhouse_url)
-        .with_database("logai");
-    create_logs_table(&clickhouse).await?;
-    info!("Clickhouse ready!");
-
-    // Conncect to qdrant
-    info!("Connecting to Qdrant at {}...", qdrant_url);
-    let qdrant = Qdrant::from_url(&qdrant_url).build()?;
-    setup_qdrant_collection(&qdrant).await?;
-    info!("Qdrant ready!");
-
-    // Load embedding model (running locally)
-    info!("Loading embedding model (First time downloads 30mb)..");
-    let mut model = TextEmbedding::try_new(
-        InitOptions::new(EmbeddingModel::AllMiniLML6V2).with_show_download_progress(true),
-    )?;
-    info!("Embedding model loaded!");
-
-    //Subscribe to logs.ingest
-    info!("Subscribing to logs.ingest...");
-    let mut subscriber = nats.subscribe("logs.ingest").await?;
-    info!("Worker ready! Waiting for logs...");
-
-    //process messages
-    while let Some(message) = subscriber.next().await {
-        match serde_json::from_slice::<LogEntry>(&message.payload) {
-            Ok(entry) => {
-                info!(
-                    id = %entry.id,
-                    level = ?entry.level,
-                    service = %entry.service,
-                    "Received Log"
-                );
-                // Store in ClickHouse (exisitng)
-                if let Err(e) = insert_log(&clickhouse, &entry).await {
-                    error!("ClickHouse insert failed: {}", e);
-                }
-
-                // Generate mebdding & store in Qdrant
-                if let Err(e) = embed_and_store(&mut model, &qdrant, &entry).await {
-                    error!("Qdrant Store failed: {}", e);
-                }
-            }
-            Err(e) => {
-                error!("Failed to parse messgae: {}", e);
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Set up the Qdrant collection (like creating a table)
-async fn setup_qdrant_collection(qdrant: &Qdrant) -> Result<(), Box<dyn std::error::Error>> {
-    // check if collection already exists or not
-    let collection = qdrant.list_collections().await?;
-    let exists = collection
-        .collections
-        .iter()
-        .any(|c| c.name == COLLECTION_NAME);
-
-    if !exists {
-        info!("Creating Qdrant collection: {}", COLLECTION_NAME);
-        qdrant
-            .create_collection(
-                CreateCollectionBuilder::new(COLLECTION_NAME)
-                    .vectors_config(VectorParamsBuilder::new(VECTOR_SIZE, Distance::Cosine)),
-            )
-            .await?;
-        info!("Collection Created");
-    } else {
-        info!("Qdrant collection already exists");
-    }
-    Ok(())
-}
-
-/// Generate embedding for a log and store in Qdrant
-async fn embed_and_store(
-    model: &mut TextEmbedding,
-    qdrant: &Qdrant,
-    entry: &LogEntry,
-) -> Result<(), Box<dyn std::error::Error>> {
-    // Create text to embed: combine service + Level + message
-    let text_to_embed = format!(
-        "service:{} level:{:?} {}",
-        entry.service, entry.level, entry.message
+    let logs: Arc<dyn LogStore> = Arc::new(ClickHouseLogStore::new(
+        &config.clickhouse_url,
+        DEFAULT_DATABASE,
+    ));
+    let vectors: Arc<dyn VectorStore> = Arc::new(
+        QdrantVectorStore::new(&config.qdrant_url, DEFAULT_COLLECTION).map_err(|e| {
+            error!(error = %e, "Invalid Qdrant settings");
+            e
+        })?,
     );
 
-    // Generate embedding (text -> 384D vector)
-    let documents: Vec<String> = vec![text_to_embed.clone()];
-    let embeddings = model.embed(documents, None)?;
-    let vector = embeddings
-        .into_iter()
-        .next()
-        .ok_or("No embeddings generated")?;
-
-    if vector.is_empty() {
-        return Err("Embedding returned empty vector".into());
+    // Database, table and collection (same DDL as v0.2.0). Waits while
+    // ClickHouse and Qdrant are still starting.
+    info!(url = %redact_urls(&config.clickhouse_url), database = DEFAULT_DATABASE, "Preparing ClickHouse");
+    if !wait_until_ready("ClickHouse", &shutdown, || logs.ensure_ready()).await? {
+        return Ok(());
     }
-    info!("Generated embedding with {} dimensions", vector.len());
+    info!("ClickHouse ready");
+    info!(url = %redact_urls(&config.qdrant_url), collection = DEFAULT_COLLECTION, "Preparing Qdrant");
+    if !wait_until_ready("Qdrant", &shutdown, || vectors.ensure_ready()).await? {
+        return Ok(());
+    }
+    info!("Qdrant ready");
 
-    // Create point with metadata (payload)
-    let payload: Payload = json!({
-        "log_id": entry.id.to_string(),
-        "service": entry.service,
-        "level": format!("{:?}", entry.level),
-        "message": entry.message,
-        "timestamp": entry.timestamp.to_rfc3339(),
-        "timestamp_unix": entry.timestamp.timestamp(),
-    })
-    .try_into()
-    .unwrap();
+    // The model loads in the background, so logs are stored from the first
+    // message. Only the logs that fit in the embed queue (about 4,000) wait
+    // for the model; the rest of what arrives before it is ready is stored
+    // without a vector (`embed_dropped`, reported as a rate-limited warning).
+    let embedder = Embedder::spawn_load(None);
 
-    let point = PointStruct::new(entry.id.to_string(), vector, payload);
+    let slow_consumer = SlowConsumerLog::new();
+    let Some(nats) = connect_nats(&config.nats_url, &shutdown, slow_consumer.clone()).await else {
+        return Ok(());
+    };
+    let subscriber = nats.subscribe(INGEST_SUBJECT).await?;
+    info!(subject = INGEST_SUBJECT, "Subscribed");
 
-    //Upsert (insert or update) into the Qdrant
-    qdrant
-        .upsert_points(UpsertPointsBuilder::new(COLLECTION_NAME, vec![point]).wait(true))
-        .await?;
+    let ingest = IngestConfig {
+        dedup: config.dedup,
+        ..IngestConfig::full()
+    };
+    info!(
+        dedup = config.dedup,
+        queue_capacity = config.queue_capacity,
+        retention_days = ?config.retention_days,
+        "Worker ready, waiting for logs"
+    );
+    let (tx, rx) = ingest_channel(config.queue_capacity);
+    let worker = IngestWorker::new(logs.clone(), vectors.clone(), embedder, ingest);
+    // The worker gets its own token: it starts draining only after the
+    // subscription is drained into its queue.
+    let worker_stop = CancellationToken::new();
+    let worker_task = tokio::spawn(worker.run(rx, worker_stop.clone()));
 
-    info!(id = %entry.id, "Embedded & stored in Qdrant");
-    Ok(())
+    if let Some(days) = config.retention_days {
+        tokio::spawn(retention_loop(
+            logs.clone(),
+            vectors.clone(),
+            chrono::Duration::days(i64::from(days)),
+            RETENTION_EVERY,
+            shutdown.clone(),
+        ));
+    }
+
+    let end = Feeder::new(tx, shutdown.clone()).run(subscriber).await;
+    worker_stop.cancel();
+    let result = worker_task.await;
+    // Flush anything the client still buffers (nothing is published here,
+    // but the drain also closes the connection cleanly).
+    let _ = nats.drain().await;
+    slow_consumer.report_rest();
+
+    match result {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            error!(error = %e, "Ingest worker stopped with lost logs");
+            return Err(e.into());
+        }
+        Err(e) => {
+            error!(error = %e, "Ingest worker task failed");
+            return Err(e.into());
+        }
+    }
+    match end {
+        FeedEnd::Shutdown => {
+            info!("Worker shut down cleanly");
+            Ok(())
+        }
+        FeedEnd::SubscriptionEnded => Err("the NATS subscription ended unexpectedly".into()),
+        FeedEnd::QueueClosed => Err("the ingest queue closed unexpectedly".into()),
+    }
 }
 
-async fn create_logs_table(client: &Client) -> Result<(), clickhouse::error::Error> {
-    client
-        .query(
-            r#"
-        CREATE TABLE IF NOT EXISTS logs (
-            id UUID,
-            timestamp DateTime64(3),
-            level String,
-            service String,
-            message String,
-            raw String,
-            trace_id Nullable(String),
-            span_id Nullable(String),
-            error_category Nullable(String),
-            fields String,
-            ingested_at DateTime64(3)
-        ) ENGINE = MergeTree()
-        ORDER BY (service, timestamp)
-        PARTITION BY toYYYYMM(timestamp)
-    "#,
-        )
-        .execute()
-        .await?;
-
-    info!("Logs table ready");
-    Ok(())
+/// Calls `ensure_ready` until it succeeds. `Unavailable` (the service is
+/// still starting, or unreachable) waits and retries, 1 s doubling to 30 s.
+/// Other errors stop startup. `Ok(false)`: shutdown was requested.
+async fn wait_until_ready<F, Fut>(
+    what: &str,
+    shutdown: &CancellationToken,
+    mut ensure_ready: F,
+) -> Result<bool, StoreError>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = StoreResult<()>>,
+{
+    let mut wait = Duration::from_secs(1);
+    loop {
+        let result = tokio::select! {
+            _ = shutdown.cancelled() => return Ok(false),
+            r = ensure_ready() => r,
+        };
+        match result {
+            Ok(()) => return Ok(true),
+            Err(e) if e.is_retryable() => {
+                warn!(error = %e, retry_in_secs = wait.as_secs(), "{what} is not reachable yet; retrying");
+            }
+            Err(e) => {
+                error!(error = %e, "{what} setup failed");
+                return Err(e);
+            }
+        }
+        tokio::select! {
+            _ = shutdown.cancelled() => return Ok(false),
+            _ = tokio::time::sleep(wait) => {}
+        }
+        wait = (wait * 2).min(STARTUP_RETRY_MAX);
+    }
 }
 
-async fn insert_log(client: &Client, entry: &LogEntry) -> Result<(), clickhouse::error::Error> {
-    client.query(r#"
-    INSERT INTO logs (id, timestamp, level, service, message, raw, trace_id, span_id, error_category, fields, ingested_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    "#)
-    .bind(entry.id)
-    .bind(entry.timestamp.timestamp_millis())
-    .bind(format!("{:?}", entry.level))
-    .bind(&entry.service)
-    .bind(&entry.message)
-    .bind(&entry.raw)
-    .bind(&entry.trace_id)
-    .bind(&entry.span_id)
-    .bind(entry.error_category.map(|e| format!("{:?}", e)))
-    .bind(serde_json::to_string(&entry.fields).unwrap_or_else(|_| "{}".to_string()))
-    .bind(entry.ingested_at.timestamp_millis())
-    .execute()
-    .await?;
+/// async-nats reports every message it drops (its subscription buffer is
+/// full) as its own `SlowConsumer` event. One warning per event would be a
+/// per-entry log flood (section 5.3), so the events are counted and logged
+/// at most once per [`SLOW_CONSUMER_LOG_EVERY`].
+#[derive(Clone)]
+struct SlowConsumerLog(Arc<Mutex<LogThrottle>>);
 
-    info!(id = %entry.id, "Log stored in Clickhouse");
-    Ok(())
+impl SlowConsumerLog {
+    fn new() -> Self {
+        Self(Arc::new(Mutex::new(LogThrottle::new(
+            SLOW_CONSUMER_LOG_EVERY,
+        ))))
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, LogThrottle> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// One dropped message. Returns the count to log now, if one is due.
+    fn record(&self, now: Instant) -> Option<u64> {
+        self.lock().add(1, now)
+    }
+
+    fn on_event(&self, subscription: u64) {
+        if let Some(dropped) = self.record(Instant::now()) {
+            warn!(
+                subscription,
+                dropped, "NATS dropped messages: the worker fell behind (slow consumer)"
+            );
+        }
+    }
+
+    /// At shutdown: logs the drops not reported yet.
+    fn report_rest(&self) {
+        let dropped = self.lock().take();
+        if dropped > 0 {
+            warn!(
+                dropped,
+                "NATS dropped messages: the worker fell behind (slow consumer)"
+            );
+        }
+    }
+}
+
+/// Connects to NATS, retrying while it is not reachable. Lost connections
+/// later are re-established by the client. `None`: shutdown was requested.
+async fn connect_nats(
+    url: &str,
+    shutdown: &CancellationToken,
+    slow_consumer: SlowConsumerLog,
+) -> Option<async_nats::Client> {
+    info!(url = %redact_urls(url), "Connecting to NATS");
+    let mut wait = Duration::from_secs(1);
+    loop {
+        let slow_consumer = slow_consumer.clone();
+        let connect = async_nats::ConnectOptions::new()
+            .event_callback(move |event| {
+                let slow_consumer = slow_consumer.clone();
+                async move {
+                    match event {
+                        Event::SlowConsumer(sid) => slow_consumer.on_event(sid),
+                        Event::Disconnected => warn!("Disconnected from NATS; reconnecting"),
+                        Event::Connected => info!("Connected to NATS"),
+                        other => info!(event = %other, "NATS event"),
+                    }
+                }
+            })
+            .connect(url);
+        let result = tokio::select! {
+            _ = shutdown.cancelled() => return None,
+            r = connect => r,
+        };
+        match result {
+            Ok(client) => return Some(client),
+            Err(e) => warn!(
+                error = %redact_urls(&e.to_string()),
+                retry_in_secs = wait.as_secs(),
+                "NATS is not reachable yet; retrying"
+            ),
+        }
+        tokio::select! {
+            _ = shutdown.cancelled() => return None,
+            _ = tokio::time::sleep(wait) => {}
+        }
+        wait = (wait * 2).min(STARTUP_RETRY_MAX);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    #[tokio::test(start_paused = true)]
+    async fn startup_waits_for_unavailable_backends() {
+        let calls = AtomicU32::new(0);
+        let token = CancellationToken::new();
+        let ready = wait_until_ready("test", &token, || {
+            let n = calls.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if n < 3 {
+                    Err(StoreError::Unavailable("starting".into()))
+                } else {
+                    Ok(())
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(ready);
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+    }
+
+    #[tokio::test]
+    async fn startup_stops_on_a_real_setup_error() {
+        let token = CancellationToken::new();
+        let err = wait_until_ready("test", &token, || async {
+            Err(StoreError::Backend("bad schema".into()))
+        })
+        .await
+        .unwrap_err();
+        assert!(matches!(err, StoreError::Backend(_)));
+    }
+
+    #[test]
+    fn slow_consumer_events_are_logged_as_a_rate_limited_count() {
+        // async-nats sends one event per dropped message.
+        let log = SlowConsumerLog::new();
+        let start = Instant::now();
+        assert_eq!(log.record(start), Some(1), "the first drop is reported");
+        let mut reports = 0;
+        for i in 0..2000u64 {
+            if log.record(start + Duration::from_millis(i * 2)).is_some() {
+                reports += 1;
+            }
+        }
+        assert_eq!(reports, 0, "no warning per dropped message");
+        assert_eq!(
+            log.record(start + SLOW_CONSUMER_LOG_EVERY),
+            Some(2001),
+            "one warning with the count since the last one"
+        );
+        log.record(start + SLOW_CONSUMER_LOG_EVERY + Duration::from_secs(1));
+        assert_eq!(log.lock().take(), 1);
+    }
+
+    #[tokio::test]
+    async fn startup_wait_ends_on_shutdown() {
+        let token = CancellationToken::new();
+        token.cancel();
+        let ready = wait_until_ready("test", &token, || async {
+            Err(StoreError::Unavailable("down".into()))
+        })
+        .await
+        .unwrap();
+        assert!(!ready);
+    }
+
+    /// Live NATS only (`STRATUM_TEST_NATS_URL`); skipped when unset. The
+    /// whole Full path except ClickHouse and Qdrant: publish on
+    /// `logs.ingest`, the feeder queues it, `IngestWorker` stores it, and
+    /// shutdown drains the subscription.
+    #[tokio::test]
+    async fn nats_to_store_end_to_end() {
+        let Some(url) = std::env::var("STRATUM_TEST_NATS_URL")
+            .ok()
+            .filter(|u| !u.is_empty())
+        else {
+            eprintln!("skipped (STRATUM_TEST_NATS_URL not set)");
+            return;
+        };
+        let client = async_nats::connect(&url).await.unwrap();
+        let subject = INGEST_SUBJECT;
+        let sub = client.subscribe(subject).await.unwrap();
+        client.flush().await.unwrap();
+
+        let store = logai_store::memory::MemoryStore::new();
+        let (tx, rx) = ingest_channel(100);
+        let worker = IngestWorker::new(
+            store.clone(),
+            store.clone(),
+            logai_embed::Embedder::fake(),
+            IngestConfig::full(),
+        );
+        let worker_stop = CancellationToken::new();
+        let worker_task = tokio::spawn(worker.run(rx, worker_stop.clone()));
+        let shutdown = CancellationToken::new();
+        let feeder = tokio::spawn(Feeder::new(tx, shutdown.clone()).run(sub));
+
+        let publisher = async_nats::connect(&url).await.unwrap();
+        for i in 0..500 {
+            let entry = logai_core::LogEntry::from_raw(logai_core::RawLogEntry {
+                message: format!("nats e2e {i}"),
+                timestamp: None,
+                service: Some("e2e".into()),
+                level: None,
+                trace_id: None,
+                fields: Default::default(),
+            });
+            publisher
+                .publish(subject, serde_json::to_vec(&entry).unwrap().into())
+                .await
+                .unwrap();
+        }
+        publisher.flush().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        shutdown.cancel();
+        assert_eq!(feeder.await.unwrap(), FeedEnd::Shutdown);
+        worker_stop.cancel();
+        worker_task.await.unwrap().unwrap();
+        let stored = store
+            .query(&logai_store::LogQuery {
+                service: Some("e2e".into()),
+                limit: 1000,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(stored.len(), 500);
+    }
 }
