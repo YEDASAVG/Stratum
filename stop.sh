@@ -1,5 +1,5 @@
 #!/bin/bash
-# LogAI Stop Script
+# Stratum Stop Script
 
 set -e
 
@@ -10,14 +10,14 @@ YELLOW='\033[1;33m'
 NC='\033[0m'
 
 echo ""
-echo -e "${YELLOW}Stopping LogAI services...${NC}"
+echo -e "${YELLOW}Stopping Stratum services...${NC}"
 echo ""
 
 # Stop API
 if [ -f /tmp/logai-api.pid ]; then
     PID=$(cat /tmp/logai-api.pid)
-    if kill -0 $PID 2>/dev/null; then
-        kill $PID
+    if kill -0 "$PID" 2>/dev/null; then
+        kill "$PID"
         echo -e "${GREEN}✓${NC} API server stopped"
     fi
     rm -f /tmp/logai-api.pid
@@ -26,8 +26,8 @@ fi
 # Stop Ingest worker
 if [ -f /tmp/logai-ingest.pid ]; then
     PID=$(cat /tmp/logai-ingest.pid)
-    if kill -0 $PID 2>/dev/null; then
-        kill $PID
+    if kill -0 "$PID" 2>/dev/null; then
+        kill "$PID"
         echo -e "${GREEN}✓${NC} Ingestion worker stopped"
     fi
     rm -f /tmp/logai-ingest.pid
@@ -46,5 +46,5 @@ if [[ "$response" =~ ^([yY][eE][sS]|[yY])$ ]]; then
 fi
 
 echo ""
-echo -e "${GREEN}LogAI stopped.${NC}"
+echo -e "${GREEN}Stratum stopped.${NC}"
 echo ""
