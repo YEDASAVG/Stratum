@@ -1,6 +1,6 @@
-# LogAI Benchmarks
+# Stratum Benchmarks
 
-Performance benchmarks for the LogAI log intelligence system.
+Performance benchmarks for Stratum.
 
 ## Benchmark Types
 

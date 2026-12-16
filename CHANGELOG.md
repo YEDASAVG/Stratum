@@ -22,16 +22,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - `./setup.sh` warns when Ollama on a Linux host only listens on 127.0.0.1, which Docker containers cannot reach ([#14](https://github.com/YEDASAVG/Stratum/issues/14)).
 - `OLLAMA_NUM_CTX` (default 8192). Ollama's own smaller default silently cut long chat prompts ([#14](https://github.com/YEDASAVG/Stratum/issues/14)).
 - The dashboard shows the active LLM provider and model instead of always saying "Groq" ([#14](https://github.com/YEDASAVG/Stratum/issues/14)).
-
-
-### Fixed
-- The dashboard now works when opened from another machine. The browser calls the dashboard's own `/api` routes and the dashboard server forwards them to the API, so no host or IP is baked into the build and `STRATUM_HOST` is no longer needed ([#12](https://github.com/YEDASAVG/Stratum/issues/12)).
-- The dashboard sends `LOGAI_API_KEY` to the API when it is set, so turning on the API key no longer breaks the dashboard. The key stays on the server ([#12](https://github.com/YEDASAVG/Stratum/issues/12)).
-
-### Security
-- The dashboard only forwards the API calls it uses (reading logs, search, stats, anomalies, services and chat). Log ingestion and every other route return 404 or 405 through port 3001, and chat requests over 64 KB are refused ([#12](https://github.com/YEDASAVG/Stratum/issues/12)).
-- Other websites cannot use the dashboard to reach the API: cross-site requests get a 403 and chat only accepts `application/json` ([#12](https://github.com/YEDASAVG/Stratum/issues/12)).
-- New optional `DASHBOARD_ALLOWED_HOSTS` setting: the dashboard refuses requests for any other host name, which blocks DNS rebinding ([#12](https://github.com/YEDASAVG/Stratum/issues/12)).
+- Docs: a quick start that gets you running in three commands, hardware guidance (RAM, CPU and model sizes), dashboard screenshots, guides for [Unraid](docs/unraid.md) and [Proxmox](docs/proxmox.md), and a tested workaround for [sending Docker container logs](docs/docker-logs.md) until built-in collection lands ([#15](https://github.com/YEDASAVG/Stratum/issues/15)).
 
 ### Changed
 - The dashboard now waits up to 5 minutes for the API by default (`API_PROXY_TIMEOUT_MS=300000`, also the maximum), up from 2 minutes, because the default local model on CPU can be slow ([#14](https://github.com/YEDASAVG/Stratum/issues/14)).
@@ -43,6 +34,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - The backend image now runs as a non-root user (uid 10001), pins Rust 1.100.1 instead of `rust:latest`, and caches compiled dependencies properly with cargo-chef, so a code-only change rebuilds only Stratum's own crates instead of every dependency ([#13](https://github.com/YEDASAVG/Stratum/issues/13)).
 - The embedding model cache path is now actually set inside the image (`FASTEMBED_CACHE_DIR`; the old `FASTEMBED_CACHE_PATH` was never read) ([#13](https://github.com/YEDASAVG/Stratum/issues/13)).
 - `start.sh` only starts the infrastructure containers (NATS, ClickHouse, Qdrant), since it runs the Stratum services on the host. Before, it also started the full Docker stack, which clashed with `./dev.sh` on port 3000 ([#13](https://github.com/YEDASAVG/Stratum/issues/13)).
+
+### Fixed
+- The demo log simulator (`docker compose --profile demo up -d`) sent nothing in Docker Compose: it ignored `API_URL` and always posted to `localhost:3000` inside its own container. It now uses `API_URL`.
+- The dashboard now works when opened from another machine. The browser calls the dashboard's own `/api` routes and the dashboard server forwards them to the API, so no host or IP is baked into the build and `STRATUM_HOST` is no longer needed ([#12](https://github.com/YEDASAVG/Stratum/issues/12)).
+- The dashboard sends `LOGAI_API_KEY` to the API when it is set, so turning on the API key no longer breaks the dashboard. The key stays on the server ([#12](https://github.com/YEDASAVG/Stratum/issues/12)).
+
+### Security
+- The dashboard only forwards the API calls it uses (reading logs, search, stats, anomalies, services and chat). Log ingestion and every other route return 404 or 405 through port 3001, and chat requests over 64 KB are refused ([#12](https://github.com/YEDASAVG/Stratum/issues/12)).
+- Other websites cannot use the dashboard to reach the API: cross-site requests get a 403 and chat only accepts `application/json` ([#12](https://github.com/YEDASAVG/Stratum/issues/12)).
+- New optional `DASHBOARD_ALLOWED_HOSTS` setting: the dashboard refuses requests for any other host name, which blocks DNS rebinding ([#12](https://github.com/YEDASAVG/Stratum/issues/12)).
 
 ## [0.1.0] - 2026-12-16
 
