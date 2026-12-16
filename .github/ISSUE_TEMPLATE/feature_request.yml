@@ -1,0 +1,20 @@
+name: Feature request
+description: Suggest an idea or a new log source
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem would this solve?
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: What would you like to see?
+  - type: textarea
+    id: sample
+    attributes:
+      label: Sample logs (for new formats)
+      description: A few redacted lines help a lot when asking for a new parser.
+      render: text

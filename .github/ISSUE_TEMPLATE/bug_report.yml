@@ -1,0 +1,50 @@
+name: Bug report
+description: Something in Stratum does not work as expected
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. ./setup.sh
+        2. logai ingest ...
+        3. ...
+    validations:
+      required: true
+  - type: dropdown
+    id: install
+    attributes:
+      label: How do you run Stratum?
+      options:
+        - Docker Compose (setup.sh)
+        - From source (cargo)
+        - Other
+    validations:
+      required: true
+  - type: dropdown
+    id: llm
+    attributes:
+      label: LLM provider
+      options:
+        - Groq
+        - Ollama
+        - Not relevant
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or sample input
+      description: Relevant output from `docker compose logs api` or a few redacted sample log lines. Please remove secrets.
+      render: shell
+  - type: input
+    id: env
+    attributes:
+      label: Environment
+      placeholder: "OS, Docker version, Stratum version or commit"

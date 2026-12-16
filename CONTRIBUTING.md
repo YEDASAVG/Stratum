@@ -1,0 +1,47 @@
+# Contributing to Stratum
+
+Thanks for helping out! Bug reports, new log parsers, docs fixes and features are all welcome.
+
+## Getting started
+
+```bash
+git clone https://github.com/YEDASAVG/Stratum.git
+cd Stratum
+cargo build --workspace
+cargo test --workspace
+```
+
+To run the full stack locally, use `./setup.sh` (Docker Compose). See the README for Groq or Ollama setup.
+
+## Before you open a pull request
+
+CI runs these, so running them first saves a round trip:
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+For dashboard changes:
+
+```bash
+cd dashboard
+pnpm install
+pnpm lint
+pnpm build
+```
+
+## Adding a log format
+
+Parsers live in `crates/logai-core/src/parser/`. A new parser needs:
+
+1. A struct that implements `LogParser`, exported from `crates/logai-core/src/parser/mod.rs`.
+2. Registration via `parser_registry.register(...)` in `crates/logai-api/src/main.rs` (and listing the new format in the CLI `--format` help text in `crates/logai-cli/src/main.rs`).
+3. Tests with a few real-looking sample lines. Small synthetic fixtures can go in
+   `crates/logai-core/tests/fixtures/`. Please never commit real logs with private data.
+
+## Good places to start
+
+Look for issues labeled [good first issue](https://github.com/YEDASAVG/Stratum/labels/good%20first%20issue)
+or [help wanted](https://github.com/YEDASAVG/Stratum/labels/help%20wanted).
