@@ -2,6 +2,8 @@
 resolver = "2"
 members = [
     "crates/logai-core",
+    "crates/logai-store",
+    "crates/logai-embed",
     "crates/logai-api",
     "crates/logai-cli",
     "crates/logai-worker",
