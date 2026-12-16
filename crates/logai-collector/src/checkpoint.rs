@@ -11,7 +11,7 @@
 //! `<file>.tmp`, which is fsynced, renamed over the file, and then the folder
 //! is fsynced so the rename itself survives a power cut.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -21,6 +21,10 @@ use serde::{Deserialize, Serialize};
 use tracing::warn;
 
 pub const CHECKPOINT_FORMAT_VERSION: u32 = 1;
+
+/// How many recently destroyed container ids are remembered (to ignore late
+/// acks for them). Older ones are forgotten; ids are never reused.
+pub(crate) const MAX_REMEMBERED_DESTROYED: usize = 1024;
 
 #[derive(Debug, Serialize, Deserialize)]
 struct StateFile {
@@ -103,8 +107,10 @@ struct Inner {
     /// Last timestamp handed to the batcher (accepted or not yet), so a
     /// follower restarted inside this process does not read lines twice.
     emitted: HashMap<String, i64>,
-    /// Destroyed containers: late acks for them must not bring them back.
+    /// Recently destroyed containers: late acks for them must not bring them
+    /// back. Bounded: oldest first out (`destroyed_order`), pruned by `retain`.
     destroyed: HashSet<String>,
+    destroyed_order: VecDeque<String>,
     dirty: bool,
 }
 
@@ -168,7 +174,14 @@ impl Checkpoints {
     pub fn forget(&self, id: &str) {
         let mut inner = self.lock();
         inner.emitted.remove(id);
-        inner.destroyed.insert(id.to_string());
+        if inner.destroyed.insert(id.to_string()) {
+            inner.destroyed_order.push_back(id.to_string());
+            while inner.destroyed_order.len() > MAX_REMEMBERED_DESTROYED {
+                if let Some(old) = inner.destroyed_order.pop_front() {
+                    inner.destroyed.remove(&old);
+                }
+            }
+        }
         if inner.accepted.remove(id).is_some() {
             inner.dirty = true;
         }
@@ -180,6 +193,10 @@ impl Checkpoints {
         let before = inner.accepted.len();
         inner.accepted.retain(|id, _| existing.contains(id));
         inner.emitted.retain(|id, _| existing.contains(id));
+        // Destroyed ids are not in a fresh list. If a very late ack still
+        // brings one back, the next `retain` (next connect or start) drops it.
+        inner.destroyed.clear();
+        inner.destroyed_order.clear();
         if inner.accepted.len() != before {
             inner.dirty = true;
         }
@@ -273,5 +290,36 @@ mod tests {
         assert!(cps.save_if_dirty().await.unwrap());
         assert!(read_checkpoints(&path).unwrap().is_empty());
         assert_eq!(cps.resume_point("a"), None);
+    }
+
+    #[test]
+    fn destroyed_ids_are_bounded_and_pruned() {
+        let dir = tempfile::tempdir().unwrap();
+        let cps = Checkpoints::load(dir.path().join("state.json"));
+        for i in 0..(MAX_REMEMBERED_DESTROYED + 500) {
+            cps.forget(&format!("gone-{i}"));
+        }
+        {
+            let inner = cps.lock();
+            assert_eq!(inner.destroyed.len(), MAX_REMEMBERED_DESTROYED);
+            assert_eq!(inner.destroyed_order.len(), MAX_REMEMBERED_DESTROYED);
+            // The newest ids are the ones kept.
+            assert!(
+                inner
+                    .destroyed
+                    .contains(&format!("gone-{}", MAX_REMEMBERED_DESTROYED + 499))
+            );
+            assert!(!inner.destroyed.contains("gone-0"));
+        }
+        // A late ack for a recently destroyed container is still ignored.
+        cps.advance(&format!("gone-{}", MAX_REMEMBERED_DESTROYED + 499), 5);
+        assert_eq!(
+            cps.resume_point(&format!("gone-{}", MAX_REMEMBERED_DESTROYED + 499)),
+            None
+        );
+        cps.retain(&HashSet::new());
+        let inner = cps.lock();
+        assert!(inner.destroyed.is_empty());
+        assert!(inner.destroyed_order.is_empty());
     }
 }

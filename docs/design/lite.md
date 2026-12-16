@@ -1096,10 +1096,13 @@ pub enum CollectorState { Starting, Running, Unavailable, Stopped }
 pub struct CollectorStatus { pub state: CollectorState, pub containers: usize, pub lines_sent: u64, pub lines_dropped_rate_limit: u64, pub last_error: Option<String> }
 
 /// POSTs batches to {api_url}/api/logs/batch with X-API-Key. Retries 5xx, 408, 429
-/// and network errors with backoff, honouring Retry-After (blocking the caller:
-/// backpressure); after the last attempt (default 6, 500 ms doubling to 10 s) it
-/// returns Unavailable and the collector retries the same batch later. Other 4xx
-/// give Rejected. Batches over 1000 entries or 1 MiB go out as several requests.
+/// and network errors with backoff, honouring Retry-After up to the maximum backoff
+/// (blocking the caller: backpressure); after the last attempt (default 6, 500 ms
+/// doubling to 10 s) it returns Unavailable and the collector retries the same batch
+/// later. Only 400 and 422 (bad data) give Rejected. 401, 403, 404, 413, redirects
+/// and other answers give Unavailable at once with a hint (key, URL, size), so a
+/// rotated key never drops logs. Redirects are not followed (the key stays with
+/// api_url). Batches over 1000 entries or 1 MiB go out as several requests.
 pub struct HttpSink { /* reqwest client */ }
 impl HttpSink {
     pub fn new(api_url: &str, api_key: Option<String>) -> Self;
@@ -1116,7 +1119,7 @@ pub fn detect_level(line: &str) -> Option<LogLevel>;
 - **Discovery.** Subscribe to `/events` (filters `type=container`, `event=start|die|destroy`) first, then list running containers, so no container starting in between is missed. bollard sends a stream request only when it is first polled, so the subscription also passes `since = now - 1 s`, which makes Docker replay anything that happened while the list was read; a container seen both ways is started once. One follower task per container id. After `die`, the follower gets up to 2 s to read the last lines (Docker ends the stream itself) before it is stopped.
 - **Following.** `logs(id, follow=true, stdout=true, stderr=true, timestamps=true, since=S)`. bollard yields `StdOut`/`StdErr` frames for normal containers and `Console` for TTY containers (`Config.Tty`, from inspect). Frames are not lines: a line can span frames and a frame can hold many lines (verified with a split line in the fake API). The follower buffers per stream until `\n`, cuts lines at `max_line_bytes` (flagging `truncated` in fields), and flushes a partial line when the stream ends.
 - **Timestamps.** Each line starts with Docker's RFC 3339 nanosecond timestamp (verified on the real daemon); it becomes `LogEntry.timestamp` and is stripped from the message.
-- **Checkpoints.** `since` is whole seconds (`bollard` `LogsOptions.since: i32`, Appendix A.6). State per container: `last_ts_ns` of the last line handed to the sink. On resume: `since = floor(last_ts_ns / 1e9)`, and lines with `ts_ns <= last_ts_ns` are dropped, so there are no duplicates and no gaps. A container without a checkpoint starts at `max(StartedAt, now - backfill)`. State is written atomically (temp file, fsync, rename, fsync of the folder) every 5 s when changed, whenever a follower stops, and on shutdown; entries for containers that no longer exist are removed at startup (list with `all=true`) and on `destroy`.
+- **Checkpoints.** `since` is whole seconds (`bollard` `LogsOptions.since: i32`, Appendix A.6). State per container: `last_ts_ns` of the last line handed to the sink. On resume: `since = floor(last_ts_ns / 1e9)`, and lines with `ts_ns <= last_ts_ns` are dropped until the first line after the checkpoint arrives, so there are no duplicates and no gaps. Known edge: two lines with the very same nanosecond timestamp, split by a stop, lose the second. Clock jumps: `since` is never later than now; a checkpoint ahead of the clock resumes from now without skipping (a few duplicates instead of losing lines); lines older than the checkpoint that come after a newer line are kept. A container without a checkpoint starts at `max(StartedAt, now - backfill)`. State is written atomically (temp file, fsync, rename, fsync of the folder) every 5 s when changed, whenever a follower stops, and on shutdown; entries for containers that no longer exist are removed at startup (list with `all=true`) and on `destroy` (recently destroyed ids are remembered, at most 1,024, to ignore late acks).
   File format: `{"version":1,"containers":{"<id>":{"last_ts_ns":1765879200123456789}}}`.
 - **Loss window.** In Lite the checkpoint means "queued", not "stored": a crash loses at most the queue content (10,000 lines). A clean shutdown loses nothing.
 - **Service name.** Label `stratum.service`, else `com.docker.compose.service`, else the container name without the leading `/`.
@@ -1126,7 +1129,7 @@ pub fn detect_level(line: &str) -> Option<LogLevel>;
 - **Message and fields.** The message is the full line (JSON lines are kept whole so error details stay searchable). Fields: `container` (name) and `stream` (`stdout`/`stderr`/`tty`). Blank lines are skipped.
 - **Rate limit.** Token bucket per container (`rate_per_sec`, `burst`; `rate_per_sec = 0` turns it off). Dropped lines are counted, and at most once a minute per container one Warn entry is emitted: `stratum: dropped N lines from <service> (rate limit)` (fields `stream = "stratum"`, `dropped_lines = N`); pending drops are also reported when the stream ends or the collector stops.
 - **Batching.** Up to `batch_max` entries or `batch_linger`, then `sink.send`.
-- **Errors.** Docker unreachable: state `Unavailable`, one warning, retry with backoff up to 60 s, recover when it comes back. A follower error restarts that follower from its checkpoint (backoff 1 s doubling to 30 s). A container whose logging driver cannot be read through the API is skipped until it starts again. Sink `Full`/`Unavailable`: the same batch is retried (500 ms doubling to 30 s) and checkpoints move only after the sink accepts it; `Rejected` drops the batch with an error log; `Closed` stops the collector with `CollectorError::SinkClosed`.
+- **Errors.** Docker unreachable: state `Unavailable`, one warning, retry with backoff up to 60 s, recover when it comes back. The backoff resets only after a session stayed up for 30 s, so a proxy that answers `/version` but blocks `/events` does not cause a reconnect every second. A follower error restarts that follower from its checkpoint (backoff 1 s doubling to 30 s). A container whose logging driver cannot be read through the API is skipped until it starts again. Sink `Full`/`Unavailable`: the same batch is retried (500 ms doubling to 30 s), the error shows in `last_error` until the sink works again, and checkpoints move only after the sink accepts it; during shutdown, once one batch is given up no later batch is sent, so no checkpoint passes undelivered lines; `Rejected` drops the batch with an error log; `Closed` stops the collector with `CollectorError::SinkClosed`.
 
 ### 8.3 Feeding Lite and Full
 

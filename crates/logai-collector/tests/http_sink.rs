@@ -240,3 +240,60 @@ async fn c11_http_sink_splits_more_than_1000_entries() {
         .collect();
     assert_eq!(sizes, vec![1000, 1000, 1]);
 }
+
+#[tokio::test]
+async fn c11_http_sink_setup_errors_are_unavailable_not_rejected() {
+    // A rotated key, a wrong URL or a size limit must not drop logs: the
+    // caller keeps its position and retries. One request each, no fast retry.
+    for (code, hint) in [
+        (401, "LOGAI_API_KEY"),
+        (403, "LOGAI_API_KEY"),
+        (404, "/api/logs/batch"),
+        (413, "size"),
+    ] {
+        let (url, api) = start_api(&[(code, None)]).await;
+        let sink = fast(HttpSink::new(&url, Some("old-key".into())), 5);
+        let err = sink.send(vec![entry(0, LogLevel::Info)]).await.unwrap_err();
+        match err {
+            SinkError::Unavailable(m) => {
+                assert!(m.contains(hint), "{code}: {m}");
+                assert!(m.contains(&format!("HTTP {code}")), "{code}: {m}");
+                assert!(!m.contains("old-key"), "{m}");
+            }
+            other => panic!("{code}: expected Unavailable, got {other:?}"),
+        }
+        assert_eq!(api.seen.lock().unwrap().len(), 1, "{code}");
+    }
+    // 422 is bad data, like 400: Rejected.
+    let (url, _api) = start_api(&[(422, None)]).await;
+    let sink = fast(HttpSink::new(&url, None), 5);
+    let err = sink.send(vec![entry(0, LogLevel::Info)]).await.unwrap_err();
+    assert!(matches!(err, SinkError::Rejected(_)), "{err:?}");
+}
+
+#[tokio::test]
+async fn c11_http_sink_does_not_follow_redirects() {
+    // The "API" redirects to a second server; the key must never reach it.
+    let (other_url, other) = start_api(&[]).await;
+    let target = format!("{other_url}/api/logs/batch");
+    let app = Router::new().fallback(move || {
+        let target = target.clone();
+        async move { (StatusCode::TEMPORARY_REDIRECT, [("location", target)]).into_response() }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let sink = fast(
+        HttpSink::new(&format!("http://{addr}"), Some("secret".into())),
+        2,
+    );
+    let err = sink.send(vec![entry(0, LogLevel::Info)]).await.unwrap_err();
+    assert!(
+        matches!(err, SinkError::Unavailable(ref m) if m.contains("redirect")),
+        "{err:?}"
+    );
+    assert!(
+        other.seen.lock().unwrap().is_empty(),
+        "redirect was followed"
+    );
+}

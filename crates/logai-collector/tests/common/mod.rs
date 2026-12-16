@@ -162,6 +162,8 @@ pub struct FakeState {
     requests: Mutex<Vec<Request>>,
     violations: Mutex<Vec<String>>,
     events: broadcast::Sender<String>,
+    /// Answer /events with 403, like a socket proxy with EVENTS=0.
+    reject_events: std::sync::atomic::AtomicBool,
 }
 
 /// The fake Docker daemon.
@@ -182,6 +184,7 @@ impl FakeDocker {
             requests: Mutex::new(Vec::new()),
             violations: Mutex::new(Vec::new()),
             events,
+            reject_events: std::sync::atomic::AtomicBool::new(false),
         });
         let app = Router::new().fallback(handle).with_state(state.clone());
         let server = tokio::spawn(async move {
@@ -302,6 +305,16 @@ impl FakeDocker {
             .unwrap_or_else(|_| panic!("no request to {path}; saw {:?}", self.requests()));
     }
 
+    pub fn reject_events(&self, reject: bool) {
+        self.state
+            .reject_events
+            .store(reject, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn count_requests(&self, path: &str) -> usize {
+        self.requests().iter().filter(|r| r.path == path).count()
+    }
+
     /// Waits until an `/events` stream is subscribed, so events are seen.
     pub async fn wait_events_subscribed(&self, timeout: Duration) {
         wait_until(timeout, || self.state.events.receiver_count() > 0)
@@ -415,6 +428,16 @@ async fn handle(State(state): State<Arc<FakeState>>, method: Method, uri: Uri) -
             }
         }
         ["containers", id, "logs"] => logs(&state, id, &req),
+        ["events"]
+            if state
+                .reject_events
+                .load(std::sync::atomic::Ordering::SeqCst) =>
+        {
+            json(
+                StatusCode::FORBIDDEN,
+                serde_json::json!({"message": "events are blocked by the proxy"}),
+            )
+        }
         ["events"] => {
             let rx = state.events.subscribe();
             let stream = futures_util::stream::unfold(rx, |mut rx| async move {

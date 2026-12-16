@@ -37,7 +37,13 @@ pub(crate) struct FollowerCtx {
     pub service: String,
     /// Whole seconds passed as `since`.
     pub since_secs: i64,
-    /// Lines with a timestamp at or before this are skipped (already sent).
+    /// Lines with a timestamp at or before this are skipped (already sent),
+    /// until the first line after it arrives.
+    ///
+    /// Known edge: two lines with the very same nanosecond timestamp, where
+    /// only the first was handed over before a stop, are both skipped on
+    /// resume, so the second is lost. Docker timestamps have nanosecond
+    /// resolution, so this needs two lines written in the same nanosecond.
     pub skip_through_ns: Option<i64>,
     pub tx: mpsc::Sender<BatchMsg>,
     pub cancel: CancellationToken,
@@ -196,10 +202,13 @@ impl Follower {
             Some((ts, ns, rest)) => (ts, Some(ns), rest),
             None => (Utc::now(), None, text),
         };
-        if let (Some(ns), Some(skip)) = (ts_ns, self.ctx.skip_through_ns)
-            && ns <= skip
-        {
-            return;
+        if let (Some(ns), Some(skip)) = (ts_ns, self.ctx.skip_through_ns) {
+            if ns <= skip {
+                return;
+            }
+            // The first line past the checkpoint ends skipping: if Docker's
+            // clock later jumps back, those lines are new and must be kept.
+            self.ctx.skip_through_ns = None;
         }
         if message.trim().is_empty() {
             return;

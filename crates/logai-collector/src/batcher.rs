@@ -10,7 +10,7 @@ use logai_core::{LogEntry, LogSink, SinkError};
 use tokio::sync::{Notify, mpsc};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, error, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::checkpoint::Checkpoints;
 use crate::status::StatusHandle;
@@ -34,6 +34,18 @@ pub(crate) enum BatchMsg {
 
 type Pending = Vec<(LogEntry, Option<(Arc<str>, i64)>)>;
 
+/// `last_error` of sink problems starts with this, so it can be cleared once
+/// the sink works again without touching Docker errors.
+const SINK_ERROR_PREFIX: &str = "log sink: ";
+
+#[derive(Debug, PartialEq, Eq)]
+enum Delivery {
+    /// Accepted, or refused for good (and dropped on purpose).
+    Done,
+    /// Not delivered and not retried any more (shutdown or sink closed).
+    GaveUp,
+}
+
 pub(crate) struct Batcher {
     pub sink: Arc<dyn LogSink>,
     pub checkpoints: Arc<Checkpoints>,
@@ -42,6 +54,8 @@ pub(crate) struct Batcher {
     pub linger: Duration,
     /// Cancelled on shutdown: failed sends are then given up (not retried);
     /// their checkpoints are not moved, so the lines are read again next time.
+    /// Once one batch is given up, later batches are not sent either, so no
+    /// checkpoint can move past the undelivered lines.
     pub stop: CancellationToken,
     /// Set when the sink answered `Closed`; `stop` is cancelled too.
     pub sink_closed: Arc<AtomicBool>,
@@ -53,6 +67,8 @@ impl Batcher {
     pub async fn run(self, mut rx: mpsc::Receiver<BatchMsg>) {
         let batch_max = self.batch_max.max(1);
         let mut pending: Pending = Vec::with_capacity(batch_max);
+        let mut gave_up = false;
+        let mut skipped = 0usize;
         while let Some(first) = rx.recv().await {
             let mut flush = self.take(first, &mut pending);
             let deadline = Instant::now() + self.linger;
@@ -67,11 +83,21 @@ impl Batcher {
             }
             if !pending.is_empty() {
                 let batch = std::mem::take(&mut pending);
-                self.deliver(batch).await;
+                if gave_up {
+                    skipped += batch.len();
+                } else {
+                    gave_up = self.deliver(batch).await == Delivery::GaveUp;
+                }
             }
             if flush {
                 self.save_now.notify_one();
             }
+        }
+        if skipped > 0 {
+            warn!(
+                entries = skipped,
+                "shutdown: later lines were not sent after a failed batch; they will be read again next start"
+            );
         }
         self.save_now.notify_one();
     }
@@ -88,16 +114,21 @@ impl Batcher {
     }
 
     /// Sends one batch, retrying until it is accepted, rejected, or the
-    /// collector stops.
-    async fn deliver(&self, batch: Pending) {
+    /// collector stops (then `GaveUp`: its checkpoints did not move).
+    async fn deliver(&self, batch: Pending) -> Delivery {
         // Halves of a batch the sink called too large are queued here.
         let mut queue = vec![batch];
         while let Some(batch) = queue.pop() {
             let mut backoff = RETRY_INITIAL;
+            let mut failures = 0u32;
             loop {
                 let entries: Vec<LogEntry> = batch.iter().map(|(e, _)| e.clone()).collect();
                 match self.sink.send(entries).await {
                     Ok(()) => {
+                        if failures > 0 {
+                            info!("log sink accepts batches again");
+                            self.status.clear_error_starting_with(SINK_ERROR_PREFIX);
+                        }
                         self.status.add_sent(batch.len() as u64);
                         self.apply_checkpoints(&batch);
                         break;
@@ -129,15 +160,20 @@ impl Batcher {
                         warn!("log sink is closed; the collector stops");
                         self.sink_closed.store(true, Ordering::SeqCst);
                         self.stop.cancel();
-                        return;
+                        return Delivery::GaveUp;
                     }
                     Err(e @ (SinkError::Full | SinkError::Unavailable(_))) => {
                         if self.stop.is_cancelled() {
                             warn!(entries = batch.len(), error = %e, "shutting down with an undelivered batch; it will be read again next start");
-                            return;
+                            return Delivery::GaveUp;
                         }
-                        debug!(error = %e, ?backoff, "log sink busy, retrying");
-                        self.status.set_error(format!("log sink: {e}"));
+                        if failures == 0 {
+                            warn!(error = %e, "log sink cannot take logs; holding them and retrying");
+                        } else {
+                            debug!(error = %e, ?backoff, "log sink still unavailable, retrying");
+                        }
+                        failures += 1;
+                        self.status.set_error(format!("{SINK_ERROR_PREFIX}{e}"));
                         tokio::select! {
                             _ = tokio::time::sleep(backoff) => {}
                             _ = self.stop.cancelled() => {}
@@ -147,6 +183,7 @@ impl Batcher {
                 }
             }
         }
+        Delivery::Done
     }
 
     fn apply_checkpoints(&self, batch: &Pending) {
@@ -155,5 +192,119 @@ impl Batcher {
                 self.checkpoints.advance(id, *ts);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use async_trait::async_trait;
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+
+    /// Answers sends from a script; Ok once the script is empty.
+    struct ScriptedSink {
+        script: Mutex<VecDeque<Result<(), SinkError>>>,
+        sent: Mutex<Vec<Vec<String>>>,
+    }
+
+    #[async_trait]
+    impl LogSink for ScriptedSink {
+        async fn send(&self, entries: Vec<LogEntry>) -> Result<(), SinkError> {
+            let next = self.script.lock().unwrap().pop_front().unwrap_or(Ok(()));
+            if next.is_ok() {
+                self.sent
+                    .lock()
+                    .unwrap()
+                    .push(entries.into_iter().map(|e| e.message).collect());
+            }
+            next
+        }
+    }
+
+    fn line(id: &Arc<str>, ts: i64) -> BatchMsg {
+        let entry = LogEntry::from_raw(logai_core::RawLogEntry {
+            message: format!("line {ts}"),
+            timestamp: None,
+            service: None,
+            level: None,
+            trace_id: None,
+            fields: Default::default(),
+        });
+        BatchMsg::Line {
+            entry,
+            checkpoint: Some((id.clone(), ts)),
+        }
+    }
+
+    fn batcher(
+        sink: Arc<ScriptedSink>,
+        dir: &tempfile::TempDir,
+        stop: CancellationToken,
+    ) -> (Batcher, Arc<Checkpoints>, StatusHandle) {
+        let checkpoints = Arc::new(Checkpoints::load(dir.path().join("state.json")));
+        let status = StatusHandle::new();
+        let b = Batcher {
+            sink,
+            checkpoints: checkpoints.clone(),
+            status: status.clone(),
+            batch_max: 100,
+            linger: Duration::from_millis(5),
+            stop,
+            sink_closed: Arc::new(AtomicBool::new(false)),
+            save_now: Arc::new(Notify::new()),
+        };
+        (b, checkpoints, status)
+    }
+
+    #[tokio::test]
+    async fn shutdown_never_moves_a_checkpoint_past_a_failed_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let sink = Arc::new(ScriptedSink {
+            script: Mutex::new(VecDeque::from([Err(SinkError::Unavailable("down".into()))])),
+            sent: Mutex::new(Vec::new()),
+        });
+        let stop = CancellationToken::new();
+        stop.cancel(); // shutting down: failed batches are given up
+        let (b, checkpoints, _) = batcher(sink.clone(), &dir, stop);
+        let id: Arc<str> = Arc::from("c1");
+        let (tx, rx) = mpsc::channel(16);
+        // Batch N (fails), then batch N+1 (the sink would accept it).
+        tx.send(line(&id, 1)).await.unwrap();
+        tx.send(BatchMsg::Flush).await.unwrap();
+        tx.send(line(&id, 2)).await.unwrap();
+        tx.send(BatchMsg::Flush).await.unwrap();
+        drop(tx);
+        b.run(rx).await;
+        assert!(sink.sent.lock().unwrap().is_empty(), "N+1 was not sent");
+        assert_eq!(checkpoints.resume_point("c1"), None);
+    }
+
+    #[tokio::test]
+    async fn unavailable_holds_the_batch_and_shows_then_clears_the_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let sink = Arc::new(ScriptedSink {
+            script: Mutex::new(VecDeque::from([Err(SinkError::Unavailable(
+                "the API refused the API key; check LOGAI_API_KEY (HTTP 401: )".into(),
+            ))])),
+            sent: Mutex::new(Vec::new()),
+        });
+        let (b, checkpoints, status) = batcher(sink.clone(), &dir, CancellationToken::new());
+        let id: Arc<str> = Arc::from("c1");
+        let (tx, rx) = mpsc::channel(16);
+        let task = tokio::spawn(b.run(rx));
+        tx.send(line(&id, 7)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        // First attempt failed: position kept, error visible.
+        assert_eq!(checkpoints.resume_point("c1"), None);
+        let err = status.snapshot().last_error.unwrap();
+        assert!(err.contains("LOGAI_API_KEY"), "{err}");
+        // The retry (after 500 ms) succeeds: same batch, error cleared.
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        assert_eq!(*sink.sent.lock().unwrap(), vec![vec!["line 7".to_string()]]);
+        assert_eq!(checkpoints.resume_point("c1"), Some(7));
+        assert_eq!(status.snapshot().last_error, None);
+        drop(tx);
+        task.await.unwrap();
     }
 }

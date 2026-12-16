@@ -104,6 +104,14 @@ impl StatusHandle {
         self.lock().1 = Some(error);
     }
 
+    /// Clears `last_error` if it starts with `prefix`.
+    pub(crate) fn clear_error_starting_with(&self, prefix: &str) {
+        let mut guard = self.lock();
+        if guard.1.as_deref().is_some_and(|e| e.starts_with(prefix)) {
+            guard.1 = None;
+        }
+    }
+
     pub(crate) fn set_containers(&self, n: usize) {
         self.inner.containers.store(n, Ordering::Relaxed);
     }

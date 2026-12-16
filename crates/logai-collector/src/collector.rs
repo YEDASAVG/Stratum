@@ -33,6 +33,8 @@ const CHECKPOINT_SAVE_INTERVAL: Duration = Duration::from_secs(5);
 /// Reconnect backoff when Docker cannot be reached.
 const RECONNECT_INITIAL: Duration = Duration::from_secs(1);
 const RECONNECT_MAX: Duration = Duration::from_secs(60);
+/// A session that lasted this long counts as healthy and resets the backoff.
+const STABLE_SESSION: Duration = Duration::from_secs(30);
 /// Follower restart backoff after a stream error.
 const RESTART_INITIAL: Duration = Duration::from_secs(1);
 const RESTART_MAX: Duration = Duration::from_secs(30);
@@ -198,7 +200,10 @@ fn docker_host(cfg: &CollectorConfig) -> String {
 async fn supervise(shared: &Shared) -> Result<(), CollectorError> {
     let host = docker_host(&shared.cfg);
     let mut backoff = RECONNECT_INITIAL;
+    // A failure was warned about and no session has been stable since.
     let mut failing = false;
+    // "Reachable again" was logged during this failure streak.
+    let mut told_reachable = false;
     loop {
         if shared.stop.is_cancelled() {
             return Ok(());
@@ -216,16 +221,26 @@ async fn supervise(shared: &Shared) -> Result<(), CollectorError> {
                 Ok(Ok(version)) => {
                     let v = version.version.unwrap_or_default();
                     let api = version.api_version.unwrap_or_default();
-                    if failing {
-                        info!(version = %v, api = %api, "Docker is reachable again");
-                    } else {
+                    if !failing {
                         info!(version = %v, api = %api, "connected to Docker");
+                    } else if !told_reachable {
+                        info!(version = %v, api = %api, "Docker answers again");
+                        told_reachable = true;
                     }
-                    failing = false;
-                    backoff = RECONNECT_INITIAL;
+                    let started = tokio::time::Instant::now();
                     match Session::new(shared, docker).run().await {
                         Ok(()) => return Ok(()),
-                        Err(e) => e,
+                        Err(e) => {
+                            // Only a session that stayed up for a while resets
+                            // the backoff; one that fails right away (a proxy
+                            // that blocks /events, say) keeps backing off.
+                            if started.elapsed() >= STABLE_SESSION {
+                                backoff = RECONNECT_INITIAL;
+                                failing = false;
+                                told_reachable = false;
+                            }
+                            e
+                        }
                     }
                 }
             },
@@ -236,6 +251,7 @@ async fn supervise(shared: &Shared) -> Result<(), CollectorError> {
         } else {
             warn!(error = %error, "Docker is unavailable; the collector keeps retrying");
             failing = true;
+            told_reachable = false;
         }
         tokio::select! {
             _ = tokio::time::sleep(backoff) => {}
@@ -458,7 +474,16 @@ impl<'a> Session<'a> {
         }
 
         let now = Utc::now();
+        let now_ns = now.timestamp_nanos_opt().unwrap_or(i64::MAX);
         let (since_secs, skip_through_ns) = match self.shared.checkpoints.resume_point(id) {
+            // A checkpoint ahead of the clock (the clock jumped back): asking
+            // Docker for a future `since` or skipping every line up to the
+            // checkpoint would lose logs. Start at now and skip nothing; a
+            // few lines may be sent twice instead.
+            Some(ns) if ns > now_ns => {
+                warn!(id = %short(id), "collector checkpoint is ahead of the clock; resuming from now");
+                (now.timestamp(), None)
+            }
             Some(ns) => (ns.div_euclid(1_000_000_000), Some(ns)),
             None => {
                 let window_start = chrono::Duration::from_std(self.shared.cfg.backfill)
@@ -468,7 +493,7 @@ impl<'a> Session<'a> {
                 let start = target
                     .started_at
                     .map_or(window_start, |s| s.max(window_start));
-                (start.timestamp(), None)
+                (start.timestamp().min(now.timestamp()), None)
             }
         };
 

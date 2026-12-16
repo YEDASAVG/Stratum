@@ -563,6 +563,21 @@ async fn c10_socket_missing_unavailable_then_recovers() {
     fake.assert_only_gets();
 }
 
+/// Decrements `n` if it is above zero; true when it did. A plain
+/// compare-exchange loop (works on every Rust version, unlike the renamed
+/// `fetch_update`).
+fn take_one(n: &std::sync::atomic::AtomicUsize) -> bool {
+    use std::sync::atomic::Ordering;
+    let mut current = n.load(Ordering::SeqCst);
+    while current > 0 {
+        match n.compare_exchange(current, current - 1, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return true,
+            Err(actual) => current = actual,
+        }
+    }
+    false
+}
+
 /// Fails the first `fail` sends with the given error, then records.
 struct FlakySink {
     fail: std::sync::atomic::AtomicUsize,
@@ -576,15 +591,10 @@ impl logai_collector::LogSink for FlakySink {
         &self,
         entries: Vec<logai_collector::LogEntry>,
     ) -> Result<(), logai_collector::SinkError> {
-        use std::sync::atomic::Ordering;
         if self.closed {
             return Err(logai_collector::SinkError::Closed);
         }
-        if self
-            .fail
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-            .is_ok()
-        {
+        if take_one(&self.fail) {
             return Err(logai_collector::SinkError::Unavailable("busy".into()));
         }
         self.inner.send(entries).await
@@ -653,5 +663,94 @@ async fn sink_closed_stops_the_collector_without_moving_checkpoints() {
             .unwrap()
             .is_empty()
     );
+    fake.assert_only_gets();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn blocked_events_keep_backing_off_instead_of_reconnecting_every_second() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = FakeDocker::start(&dir.path().join("docker.sock")).await;
+    fake.reject_events(true);
+    let sink = Arc::new(RecordingSink::default());
+    let run = spawn(config(&fake.host(), dir.path().join("state.json")), sink);
+    // Backoff 1 s, 2 s, 4 s: sessions start at about 0, 1, 3 and 7 s. Before
+    // the fix every successful /version reset it, giving one cycle a second.
+    tokio::time::sleep(Duration::from_millis(6000)).await;
+    let versions = fake.count_requests("/version");
+    assert!(
+        (2..=4).contains(&versions),
+        "{versions} /version calls in 6 s"
+    );
+    let status = run.status.snapshot();
+    assert_eq!(status.state, CollectorState::Unavailable);
+    let err = status.last_error.unwrap_or_default();
+    assert!(err.contains("event stream"), "{err}");
+    run.stop().await.unwrap();
+    fake.assert_only_gets();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clock_jump_checkpoint_ahead_of_now_resumes_from_now_without_skipping() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_file = dir.path().join("state.json");
+    let id = cid(1);
+    let now = Utc::now();
+    // The checkpoint is a day ahead (the clock jumped back since it was saved).
+    let ahead = ns(now + chrono::Duration::days(1));
+    logai_collector::write_checkpoints(
+        &state_file,
+        &std::collections::BTreeMap::from([(id.clone(), ahead)]),
+    )
+    .unwrap();
+    let fake = FakeDocker::start(&dir.path().join("docker.sock")).await;
+    let mut c =
+        FakeContainer::new(&id, "app").line(1, now + chrono::Duration::seconds(2), "fresh line");
+    c.started_at = now - chrono::Duration::seconds(10);
+    fake.add(c);
+    let sink = Arc::new(RecordingSink::default());
+    let started = Utc::now();
+    let run = spawn(config(&fake.host(), state_file), sink.clone());
+    sink.wait_for(1, WAIT).await;
+    assert_eq!(sink.messages(), vec!["fresh line"]);
+    let since: i64 = fake.log_requests(&id)[0]
+        .param("since")
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(
+        since <= Utc::now().timestamp(),
+        "since {since} is in the future"
+    );
+    assert!(since >= started.timestamp() - 1);
+    run.stop().await.unwrap();
+    fake.assert_only_gets();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clock_jump_lines_older_than_checkpoint_after_a_newer_line_are_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_file = dir.path().join("state.json");
+    let id = cid(1);
+    let t = base_time();
+    logai_collector::write_checkpoints(
+        &state_file,
+        &std::collections::BTreeMap::from([(id.clone(), ns(at(t, 500)))]),
+    )
+    .unwrap();
+    let fake = FakeDocker::start(&dir.path().join("docker.sock")).await;
+    fake.add(
+        FakeContainer::new(&id, "app")
+            .line(1, at(t, 100), "already sent")
+            .line(1, at(t, 500), "already sent too")
+            .line(1, at(t, 900), "new line")
+            // Docker's clock jumped back: older timestamp, but a new line.
+            .line(1, at(t, 200), "after the jump"),
+    );
+    let sink = Arc::new(RecordingSink::default());
+    let run = spawn(config(&fake.host(), state_file), sink.clone());
+    sink.wait_for(2, WAIT).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(sink.messages(), vec!["new line", "after the jump"]);
+    run.stop().await.unwrap();
     fake.assert_only_gets();
 }

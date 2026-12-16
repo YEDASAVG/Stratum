@@ -16,11 +16,24 @@ pub const MAX_BATCH_BODY_BYTES: usize = 1024 * 1024;
 
 const API_KEY_HEADER: &str = "X-API-Key";
 
-/// POSTs batches to `{api_url}/api/logs/batch` with `X-API-Key`. Retries 5xx,
-/// 408, 429 and network errors with backoff, blocking the caller (that is the
-/// backpressure); `Retry-After` is honoured up to the maximum backoff. Other
-/// 4xx answers give `SinkError::Rejected`. After the last attempt the error is
-/// `SinkError::Unavailable` and the caller retries later.
+/// POSTs batches to `{api_url}/api/logs/batch` with `X-API-Key`.
+///
+/// How answers are handled:
+///
+/// - 2xx: delivered.
+/// - 5xx, 408, 429 and network errors: retried here with backoff, blocking the
+///   caller (that is the backpressure). `Retry-After` (whole seconds) is
+///   honoured but capped at the maximum backoff (10 s by default), so a server
+///   asking for a long wait cannot stall the collector past that; the caller
+///   retries again later anyway. After the last attempt: `SinkError::Unavailable`.
+/// - 400 and 422 (the API refused the data itself): `SinkError::Rejected`. The
+///   collector drops that batch.
+/// - Any other answer, such as 401/403 (wrong or rotated API key), 404 (an
+///   API without `/api/logs/batch`), 413 or a redirect: `SinkError::Unavailable`
+///   at once, with a message saying what to fix. The collector keeps its
+///   position and retries, so nothing is lost while the setup is fixed.
+///
+/// Redirects are never followed, so the API key is only sent to `api_url`.
 ///
 /// The body is a JSON array of `RawLogEntry` (message, timestamp, service,
 /// level, trace_id, fields); the API answers `200 {"accepted": n}`. A batch
@@ -45,6 +58,8 @@ impl HttpSink {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
             .connect_timeout(Duration::from_secs(5))
+            // Never forward X-API-Key to another place.
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap_or_default();
         let api_key = api_key
@@ -64,7 +79,8 @@ impl HttpSink {
         }
     }
 
-    /// Changes the retry schedule (`max_attempts` is at least 1).
+    /// Changes the retry schedule (`max_attempts` is at least 1). `max_backoff`
+    /// also caps how long a `Retry-After` answer is waited for.
     pub fn with_retry(
         mut self,
         max_attempts: u32,
@@ -110,8 +126,12 @@ impl HttpSink {
                         .map(Duration::from_secs);
                     let text = short_body(resp).await;
                     let message = format!("HTTP {}: {}", status.as_u16(), text);
-                    if !is_retryable(status) {
-                        return Err(SinkError::Rejected(message));
+                    match classify(status) {
+                        Answer::Retry => {}
+                        Answer::Rejected => return Err(SinkError::Rejected(message)),
+                        Answer::Setup(hint) => {
+                            return Err(SinkError::Unavailable(format!("{hint} ({message})")));
+                        }
                     }
                     if let Some(after) = retry_after {
                         wait = after;
@@ -131,10 +151,34 @@ impl HttpSink {
     }
 }
 
-fn is_retryable(status: StatusCode) -> bool {
-    status.is_server_error()
-        || status == StatusCode::REQUEST_TIMEOUT
-        || status == StatusCode::TOO_MANY_REQUESTS
+enum Answer {
+    /// Temporary: retry here with backoff.
+    Retry,
+    /// The data itself was refused: do not retry.
+    Rejected,
+    /// A setup problem (key, URL, limits): keep the position and wait.
+    Setup(&'static str),
+}
+
+fn classify(status: StatusCode) -> Answer {
+    match status {
+        s if s.is_server_error() => Answer::Retry,
+        StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS => Answer::Retry,
+        StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY => Answer::Rejected,
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
+            Answer::Setup("the API refused the API key; check LOGAI_API_KEY")
+        }
+        StatusCode::NOT_FOUND => Answer::Setup(
+            "the API has no /api/logs/batch; check STRATUM_API_URL and the API version",
+        ),
+        StatusCode::PAYLOAD_TOO_LARGE => {
+            Answer::Setup("the API refused the request size; check its body size limit")
+        }
+        s if s.is_redirection() => Answer::Setup(
+            "the API answered with a redirect, which is not followed; check STRATUM_API_URL",
+        ),
+        _ => Answer::Setup("unexpected answer from the API"),
+    }
 }
 
 async fn short_body(resp: reqwest::Response) -> String {
