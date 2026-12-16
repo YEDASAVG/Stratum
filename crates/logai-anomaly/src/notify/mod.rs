@@ -33,6 +33,8 @@ pub const NOTIFY_TIMEOUT: Duration = Duration::from_secs(10);
 pub const NOTIFY_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Error bodies are cut to this many characters.
 const ERROR_BODY_LIMIT: usize = 200;
+/// At most this many bytes of an error body are read from the network.
+const ERROR_BODY_READ_LIMIT: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AlertEvent {
@@ -138,7 +140,9 @@ pub trait Notifier: Send + Sync {
     async fn send(&self, alert: &AlertMessage) -> Result<(), NotifyError>;
 }
 
-/// The shared HTTP client: 10 s total, 5 s connect.
+/// The shared HTTP client: 10 s total, 5 s connect, redirects not followed
+/// (a redirect could carry `X-Gotify-Key` or custom webhook headers to
+/// another host, and a 307 would replay the POST there).
 pub fn default_client() -> Client {
     client_with_timeout(NOTIFY_TIMEOUT)
 }
@@ -147,6 +151,7 @@ pub(crate) fn client_with_timeout(timeout: Duration) -> Client {
     Client::builder()
         .connect_timeout(NOTIFY_CONNECT_TIMEOUT.min(timeout))
         .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .unwrap_or_else(|_| Client::new())
 }
@@ -373,13 +378,36 @@ pub(crate) async fn check_response(
     if status.is_success() {
         return Ok(());
     }
-    let body = response.text().await.unwrap_or_default();
+    if status.is_redirection() {
+        return Err(NotifyError::Status {
+            kind,
+            status: status.as_u16(),
+            body: "redirects are not followed; set the URL to the final address".to_string(),
+        });
+    }
+    let body = read_capped(response, ERROR_BODY_READ_LIMIT).await;
     let body = scrubber.scrub(&body);
     Err(NotifyError::Status {
         kind,
         status: status.as_u16(),
         body: truncate_chars(&body, ERROR_BODY_LIMIT),
     })
+}
+
+/// Read at most `limit` bytes of the body (lossy UTF-8). Read errors end
+/// the read early; the error body is only informational.
+async fn read_capped(mut response: reqwest::Response, limit: usize) -> String {
+    let mut buf: Vec<u8> = Vec::new();
+    while buf.len() < limit {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                let take = chunk.len().min(limit - buf.len());
+                buf.extend_from_slice(&chunk[..take]);
+            }
+            Ok(None) | Err(_) => break,
+        }
+    }
+    String::from_utf8_lossy(&buf).into_owned()
 }
 
 /// Cut `text` to at most `max` characters (not bytes).
@@ -396,15 +424,16 @@ pub(crate) async fn post_json<T: serde::Serialize + ?Sized>(
     client: &Client,
     kind: &'static str,
     url: &str,
-    headers: &[(reqwest::header::HeaderName, reqwest::header::HeaderValue)],
+    headers: &reqwest::header::HeaderMap,
     body: &T,
     scrubber: &Scrubber,
 ) -> Result<(), NotifyError> {
-    let mut request = client.post(url).json(body);
-    for (name, value) in headers {
-        request = request.header(name.clone(), value.clone());
-    }
-    let response = request
+    // Headers first: `json()` only sets Content-Type when none is present, so
+    // a configured Content-Type replaces the JSON one instead of duplicating it.
+    let response = client
+        .post(url)
+        .headers(headers.clone())
+        .json(body)
         .send()
         .await
         .map_err(|e| transport_error(e, scrubber))?;
@@ -450,18 +479,42 @@ pub(crate) mod test_support {
         task: tokio::task::JoinHandle<()>,
     }
 
+    enum Answer {
+        /// Statuses in order (the last one repeats), extra header lines, body.
+        Statuses(Vec<u16>, String, String),
+        /// Write these bytes, then keep the connection open.
+        RawThenHold(String),
+        /// Never answer.
+        Silent,
+    }
+
     impl FakeServer {
         /// Answer with `statuses` in order (the last one repeats) and `body`.
         pub async fn start(statuses: Vec<u16>, body: &str) -> Self {
-            Self::spawn(Some((statuses, body.to_string()))).await
+            Self::start_with_headers(statuses, "", body).await
+        }
+
+        /// Like `start`, with extra response header lines (each ending in `\r\n`).
+        pub async fn start_with_headers(statuses: Vec<u16>, headers: &str, body: &str) -> Self {
+            Self::spawn(Answer::Statuses(
+                statuses,
+                headers.to_string(),
+                body.to_string(),
+            ))
+            .await
+        }
+
+        /// Write `raw` as the whole answer so far, then never finish it.
+        pub async fn raw_then_hold(raw: String) -> Self {
+            Self::spawn(Answer::RawThenHold(raw)).await
         }
 
         /// Accept connections and read requests but never answer.
         pub async fn silent() -> Self {
-            Self::spawn(None).await
+            Self::spawn(Answer::Silent).await
         }
 
-        async fn spawn(answers: Option<(Vec<u16>, String)>) -> Self {
+        async fn spawn(answers: Answer) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
             let requests = Arc::new(Mutex::new(Vec::new()));
@@ -481,20 +534,24 @@ pub(crate) mod test_support {
                         list.len() - 1
                     };
                     match &answers {
-                        Some((statuses, body)) => {
+                        Answer::Statuses(statuses, headers, body) => {
                             let status = statuses
                                 .get(attempt)
                                 .or(statuses.last())
                                 .copied()
                                 .unwrap_or(200);
                             let response = format!(
-                                "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                "HTTP/1.1 {status} X\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
                                 body.len()
                             );
                             let _ = socket.write_all(response.as_bytes()).await;
                             let _ = socket.shutdown().await;
                         }
-                        None => held.push(socket),
+                        Answer::RawThenHold(raw) => {
+                            let _ = socket.write_all(raw.as_bytes()).await;
+                            held.push(socket);
+                        }
+                        Answer::Silent => held.push(socket),
                     }
                 }
             });
@@ -753,6 +810,63 @@ mod tests {
         let elapsed = started.elapsed();
         assert!(elapsed < Duration::from_secs(11), "took {elapsed:?}");
         assert!(server.count() >= 5);
+    }
+
+    #[tokio::test]
+    async fn redirects_are_not_followed() {
+        let target = FakeServer::start(vec![200], "ok").await;
+        let location = format!("Location: {}\r\n", target.url("/stolen"));
+        let redirector = FakeServer::start_with_headers(vec![307], &location, "").await;
+        let base = redirector.url("");
+        for notifier in all_notifiers(&base, default_client()) {
+            let err = notifier
+                .send(&sample_message(Severity::Critical))
+                .await
+                .unwrap_err();
+            match &err {
+                NotifyError::Status { status, body, .. } => {
+                    assert_eq!(*status, 307);
+                    assert!(body.contains("redirects are not followed"), "{body}");
+                }
+                other => panic!("{}: expected status error, got {other:?}", notifier.kind()),
+            }
+            assert!(!err.to_string().contains(MARKER));
+        }
+        assert_eq!(redirector.count(), 5);
+        assert_eq!(
+            target.count(),
+            0,
+            "no request may reach the redirect target"
+        );
+    }
+
+    #[tokio::test]
+    async fn error_body_read_is_capped() {
+        // Claims 10 MB, sends 8 KB, then stalls. Reading it all would hang
+        // until the 10 s timeout; the capped read returns at once.
+        let raw = format!(
+            "HTTP/1.1 500 X\r\nContent-Length: 10000000\r\n\r\n{}",
+            "e".repeat(8192)
+        );
+        let server = FakeServer::raw_then_hold(raw).await;
+        let notifier = &all_notifiers(&server.url(""), default_client())[0];
+        let started = Instant::now();
+        let err = notifier
+            .send(&sample_message(Severity::Info))
+            .await
+            .unwrap_err();
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "{:?}",
+            started.elapsed()
+        );
+        match err {
+            NotifyError::Status { status, body, .. } => {
+                assert_eq!(status, 500);
+                assert_eq!(body, "e".repeat(200));
+            }
+            other => panic!("expected status error, got {other:?}"),
+        }
     }
 
     #[test]

@@ -105,6 +105,8 @@ pub struct NtfyConfig {
     pub name: Option<String>,
     #[serde(default = "default_ntfy_url")]
     pub url: String,
+    /// May be left out when `url` is a full topic URL (`https://ntfy.sh/my-topic`).
+    #[serde(default)]
     pub topic: String,
     #[serde(default)]
     pub token: Option<String>,

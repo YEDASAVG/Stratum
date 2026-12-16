@@ -4,7 +4,7 @@ use super::{AlertEvent, AlertMessage, Notifier, NotifyError, Scrubber, post_json
 use crate::config::{ConfigError, GotifyConfig, Severity};
 use async_trait::async_trait;
 use reqwest::Client;
-use reqwest::header::{HeaderName, HeaderValue};
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde::Serialize;
 
 const KIND: &str = "gotify";
@@ -12,7 +12,7 @@ const KIND: &str = "gotify";
 pub struct GotifyNotifier {
     name: String,
     endpoint: String,
-    headers: Vec<(HeaderName, HeaderValue)>,
+    headers: HeaderMap,
     min_severity: Severity,
     notify_resolved: bool,
     client: Client,
@@ -37,10 +37,12 @@ impl GotifyNotifier {
         })?;
         value.set_sensitive(true);
         let scrubber = Scrubber::default().secret(&token);
+        let mut headers = HeaderMap::new();
+        headers.insert(HeaderName::from_static("x-gotify-key"), value);
         Ok(Self {
             name,
             endpoint: format!("{}/message", url.trim_end_matches('/')),
-            headers: vec![(HeaderName::from_static("x-gotify-key"), value)],
+            headers,
             min_severity: config.min_severity,
             notify_resolved: config.notify_resolved,
             client,

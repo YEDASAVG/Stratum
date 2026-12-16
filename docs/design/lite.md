@@ -1180,14 +1180,14 @@ pub fn try_build_notifiers(config: &AnomalyConfig) -> Result<Vec<Arc<dyn Notifie
 
 ### 9.2 Implementations
 
-One shared `reqwest::Client`: 10 s total, 5 s connect (today's Slack values, `crates/logai-anomaly/src/slack.rs:9-10`). Every error goes through `without_url()`.
+One shared `reqwest::Client`: 10 s total, 5 s connect (today's Slack values, `crates/logai-anomaly/src/slack.rs:9-10`), redirects not followed (a 3xx answer is an error, so `X-Gotify-Key` and custom headers never reach another host). Every error goes through `without_url()`; at most 4 KB of an error body is read. Sends for all alerts of one rule tick run concurrently, at most 8 at a time.
 
 | Kind | Request |
 |---|---|
-| ntfy | `POST {url}` JSON `{"topic","title","message","priority","tags"}` (JSON publishing avoids non-ASCII header problems). Priority: Critical 5, Warning 4, Info 3. `Authorization: Bearer {token}` if set. Title: `[Stratum] {severity}: {rule} on {service}`. |
-| Discord | `POST {webhook_url}` JSON `{"username":"Stratum","embeds":[{"title","description","color","fields":[service,severity],"timestamp","footer":{"text":"Stratum Anomaly Detection"}}]}`; title cut to 256, description to 4096 characters. |
+| ntfy | `POST {url}` JSON `{"topic","title","message","priority","tags"}` (JSON publishing avoids non-ASCII header problems). Priority: Critical 5, Warning 4, Info 3. `Authorization: Bearer {token}` if set. Title: `[Stratum] {severity}: {rule} on {service}`. A `url` with a path is read as a topic URL (`https://ntfy.sh/my-topic`): its last segment is the topic when `topic` is empty or equal; anything else (including ntfy under a sub-path) is a config error. |
+| Discord | `POST {webhook_url}` JSON `{"username":"Stratum","embeds":[{"title","description","color","fields":[service,severity],"timestamp","footer":{"text":"Stratum Anomaly Detection"}}]}`; title cut to 256, description to 4096 characters. `"allowed_mentions":{"parse":[]}`, and every `@` in text gets a zero-width space after it so log content cannot ping anyone. |
 | Gotify | `POST {url}/message` with header `X-Gotify-Key: {token}` (not `?token=`, so it never appears in a URL), JSON `{"title","message","priority"}`; Critical 8, Warning 5, Info 2. |
-| Webhook | `POST {url}` with optional extra headers, JSON below. |
+| Webhook | `POST {url}` with optional extra headers (a configured `Content-Type` replaces the JSON one; the same header twice is a config error), JSON below. |
 | Slack | Today's message format (`crates/logai-anomaly/src/slack.rs:100-132`) behind the trait. |
 
 Webhook body, version 1:

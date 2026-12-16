@@ -5,7 +5,7 @@ use super::{AlertEvent, AlertMessage, Notifier, NotifyError, Scrubber, post_json
 use crate::config::{ConfigError, NtfyConfig, Severity};
 use async_trait::async_trait;
 use reqwest::Client;
-use reqwest::header::{AUTHORIZATION, HeaderName, HeaderValue};
+use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
 use serde::Serialize;
 
 const KIND: &str = "ntfy";
@@ -14,7 +14,7 @@ pub struct NtfyNotifier {
     name: String,
     url: String,
     topic: String,
-    headers: Vec<(HeaderName, HeaderValue)>,
+    headers: HeaderMap,
     min_severity: Severity,
     notify_resolved: bool,
     client: Client,
@@ -32,17 +32,10 @@ struct NtfyMessage<'a> {
 
 impl NtfyNotifier {
     pub fn new(name: String, config: &NtfyConfig, client: Client) -> Result<Self, ConfigError> {
-        let url = super::validate_url(KIND, &name, "url", &config.url)?
-            .trim_end_matches('/')
-            .to_string();
-        let topic = super::require_non_empty(KIND, &name, "topic", &config.topic)?;
-        if topic.contains('/') {
-            return Err(ConfigError::Invalid(format!(
-                "notifier {KIND} \"{name}\": topic must not contain '/'"
-            )));
-        }
+        let raw_url = super::validate_url(KIND, &name, "url", &config.url)?;
+        let (url, topic) = resolve_topic(&name, &raw_url, &config.topic)?;
         let mut scrubber = Scrubber::default().secret(&topic);
-        let mut headers = Vec::new();
+        let mut headers = HeaderMap::new();
         if let Some(token) = config
             .token
             .as_deref()
@@ -55,7 +48,7 @@ impl NtfyNotifier {
                 ))
             })?;
             value.set_sensitive(true);
-            headers.push((AUTHORIZATION, value));
+            headers.insert(AUTHORIZATION, value);
             scrubber = scrubber.secret(token);
         }
         Ok(Self {
@@ -84,6 +77,51 @@ impl NtfyNotifier {
             priority,
             tags,
         }
+    }
+}
+
+/// Split the configured server URL and topic. JSON publishing must go to the
+/// server root: posting JSON to `https://ntfy.sh/my-topic` would show the raw
+/// JSON as the message text. So a URL with a path is read as a topic URL:
+/// - no `topic`: the last path segment is the topic;
+/// - `topic` equal to the last segment: it is stripped from the URL;
+/// - any other `topic`: error (ntfy under a sub-path is not supported).
+///
+/// Errors never contain the URL or the topic.
+fn resolve_topic(name: &str, url: &str, topic: &str) -> Result<(String, String), ConfigError> {
+    let invalid =
+        |reason: &str| ConfigError::Invalid(format!("notifier {KIND} \"{name}\": {reason}"));
+    let parsed = reqwest::Url::parse(url).map_err(|_| invalid("url is not a valid http(s) URL"))?;
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(invalid("url must not contain a query or fragment"));
+    }
+    let topic = topic.trim();
+    let segments: Vec<&str> = parsed
+        .path_segments()
+        .into_iter()
+        .flatten()
+        .filter(|s| !s.is_empty())
+        .collect();
+    let root = {
+        let mut root = parsed.clone();
+        root.set_path("");
+        root.as_str().trim_end_matches('/').to_string()
+    };
+
+    match (segments.as_slice(), topic.is_empty()) {
+        ([], true) => Err(invalid("topic is empty")),
+        ([], false) => {
+            if topic.contains('/') {
+                Err(invalid("topic must not contain '/'"))
+            } else {
+                Ok((root, topic.to_string()))
+            }
+        }
+        ([only], true) => Ok((root, (*only).to_string())),
+        ([only], false) if *only == topic => Ok((root, topic.to_string())),
+        _ => Err(invalid(
+            "url must be the server address only (for example https://ntfy.sh) and the topic goes in `topic`; ntfy under a sub-path is not supported",
+        )),
     }
 }
 
@@ -200,6 +238,58 @@ mod tests {
             "[Stratum] Resolved: Error Spike on api"
         );
         assert_eq!(reqs[2].json()["tags"][0], "white_check_mark");
+    }
+
+    #[test]
+    fn topic_in_url_is_detected() {
+        let build = |url: &str, topic: &str| {
+            let mut cfg = config(url.to_string(), None);
+            cfg.topic = topic.to_string();
+            NtfyNotifier::new("x".into(), &cfg, default_client())
+        };
+        // Full topic URL, no topic field: the path is the topic
+        let n = build("https://ntfy.sh/alerts-SECRET/", "").unwrap();
+        assert_eq!(
+            (n.url.as_str(), n.topic.as_str()),
+            ("https://ntfy.sh", "alerts-SECRET")
+        );
+        // Topic repeated in both places: stripped from the URL
+        let n = build("https://ntfy.sh/alerts-SECRET", "alerts-SECRET").unwrap();
+        assert_eq!(
+            (n.url.as_str(), n.topic.as_str()),
+            ("https://ntfy.sh", "alerts-SECRET")
+        );
+        // Plain server URL keeps its port
+        let n = build("http://127.0.0.1:8080/", "t1").unwrap();
+        assert_eq!(
+            (n.url.as_str(), n.topic.as_str()),
+            ("http://127.0.0.1:8080", "t1")
+        );
+        // Different topics, sub-paths and queries are clear errors without the secret
+        for (url, topic) in [
+            ("https://ntfy.sh/alerts-SECRET", "other-SECRET"),
+            ("https://push.example.com/ntfy/alerts-SECRET", ""),
+            ("https://ntfy.sh/?t=SECRET", "abc"),
+        ] {
+            let err = build(url, topic).err().expect(url).to_string();
+            assert!(err.contains("notifier ntfy \"x\""), "{err}");
+            assert!(!err.contains("SECRET"), "{err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn topic_url_posts_json_to_server_root() {
+        let server = FakeServer::start(vec![200], "{}").await;
+        let mut cfg = config(server.url("/my-topic"), None);
+        cfg.topic = String::new();
+        let notifier = NtfyNotifier::new("phone".into(), &cfg, default_client()).unwrap();
+        notifier
+            .send(&sample_message(Severity::Warning))
+            .await
+            .unwrap();
+        let req = &server.requests()[0];
+        assert_eq!(req.path, "/");
+        assert_eq!(req.json()["topic"], "my-topic");
     }
 
     #[test]

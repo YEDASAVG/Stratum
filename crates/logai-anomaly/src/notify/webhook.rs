@@ -4,7 +4,7 @@ use super::{AlertEvent, AlertMessage, Notifier, NotifyError, Scrubber, post_json
 use crate::config::{ConfigError, Severity, WebhookConfig};
 use async_trait::async_trait;
 use reqwest::Client;
-use reqwest::header::{HeaderName, HeaderValue};
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde::Serialize;
 use uuid::Uuid;
 
@@ -13,7 +13,7 @@ const KIND: &str = "webhook";
 pub struct WebhookNotifier {
     name: String,
     url: String,
-    headers: Vec<(HeaderName, HeaderValue)>,
+    headers: HeaderMap,
     min_severity: Severity,
     notify_resolved: bool,
     client: Client,
@@ -40,7 +40,7 @@ impl WebhookNotifier {
     pub fn new(name: String, config: &WebhookConfig, client: Client) -> Result<Self, ConfigError> {
         let url = super::validate_url(KIND, &name, "url", &config.url)?;
         let mut scrubber = Scrubber::default().url(&url);
-        let mut headers = Vec::with_capacity(config.headers.len());
+        let mut headers = HeaderMap::new();
         for (key, value) in &config.headers {
             let header_name = HeaderName::from_bytes(key.trim().as_bytes()).map_err(|_| {
                 ConfigError::Invalid(format!(
@@ -54,7 +54,12 @@ impl WebhookNotifier {
             })?;
             header_value.set_sensitive(true);
             scrubber = scrubber.header_value(value);
-            headers.push((header_name, header_value));
+            // `insert` (not append): one value per header name, whatever its case.
+            if headers.insert(header_name, header_value).is_some() {
+                return Err(ConfigError::Invalid(format!(
+                    "notifier {KIND} \"{name}\": header {key:?} is set twice"
+                )));
+            }
         }
         Ok(Self {
             name,
@@ -180,6 +185,60 @@ mod tests {
         assert_eq!(resolved["event"], "alert.resolved");
         assert!(resolved["current_value"].is_null());
         assert_eq!(resolved["alert_id"], active.id.to_string());
+    }
+
+    #[tokio::test]
+    async fn custom_content_type_replaces_json_one() {
+        let server = FakeServer::start(vec![200], "ok").await;
+        let mut headers = BTreeMap::new();
+        headers.insert(
+            "Content-Type".to_string(),
+            "application/vnd.stratum+json".to_string(),
+        );
+        let notifier = WebhookNotifier::new(
+            "hook".into(),
+            &WebhookConfig {
+                name: None,
+                url: server.url("/hook"),
+                headers,
+                min_severity: Severity::Info,
+                notify_resolved: false,
+            },
+            default_client(),
+        )
+        .unwrap();
+        notifier
+            .send(&sample_message(Severity::Info))
+            .await
+            .unwrap();
+        let req = &server.requests()[0];
+        let content_types: Vec<&str> = req
+            .headers
+            .iter()
+            .filter(|(k, _)| k == "content-type")
+            .map(|(_, v)| v.as_str())
+            .collect();
+        assert_eq!(content_types, vec!["application/vnd.stratum+json"]);
+        assert_eq!(req.json()["version"], 1);
+    }
+
+    #[test]
+    fn same_header_twice_in_any_case_is_a_config_error() {
+        let mut headers = BTreeMap::new();
+        headers.insert("content-type".to_string(), "a/b".to_string());
+        headers.insert("Content-Type".to_string(), "c/d".to_string());
+        let result = WebhookNotifier::new(
+            "hook".into(),
+            &WebhookConfig {
+                name: None,
+                url: "https://example.com/h".into(),
+                headers,
+                min_severity: Severity::Info,
+                notify_resolved: false,
+            },
+            default_client(),
+        );
+        assert!(result.is_err());
     }
 
     #[test]

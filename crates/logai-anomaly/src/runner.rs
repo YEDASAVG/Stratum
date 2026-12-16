@@ -8,6 +8,7 @@ use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tokio::time::{MissedTickBehavior, interval, timeout};
 use tracing::{error, info, warn};
@@ -34,6 +35,41 @@ struct Delivery {
     /// Notifier indices that received a firing message; they get the
     /// resolved message if they opted in.
     delivered: HashSet<usize>,
+}
+
+/// Most notification requests in flight at once.
+const MAX_CONCURRENT_SENDS: usize = 8;
+
+/// One message to one notifier. `slot` groups jobs of the same alert.
+struct SendJob {
+    slot: usize,
+    notifier: usize,
+    message: AlertMessage,
+}
+
+struct SendResult {
+    slot: usize,
+    notifier: usize,
+    ok: bool,
+}
+
+/// Group results by slot into (succeeded, failed) notifier indices, each
+/// in ascending order.
+fn split_results(slots: usize, results: Vec<SendResult>) -> Vec<(Vec<usize>, Vec<usize>)> {
+    let mut per_slot = vec![(Vec::new(), Vec::new()); slots];
+    for r in results {
+        let (succeeded, failed) = &mut per_slot[r.slot];
+        if r.ok {
+            succeeded.push(r.notifier);
+        } else {
+            failed.push(r.notifier);
+        }
+    }
+    for (succeeded, failed) in &mut per_slot {
+        succeeded.sort_unstable();
+        failed.sort_unstable();
+    }
+    per_slot
 }
 
 // Main runner that orchestrates anomaly detection
@@ -145,16 +181,26 @@ impl AnomalyRunner {
             .alert_engine
             .resolve_cleared_for_rule(rule_name, &firing_services);
         outcome.resolved = resolved.len();
-        for alert in resolved {
+        let mut resolved_jobs = Vec::new();
+        for (slot, alert) in resolved.iter().enumerate() {
             info!(
                 rule = %alert.key.rule_name,
                 service = %alert.key.service,
                 "Alert resolved"
             );
-            outcome.failed += self.send_resolved(&alert).await;
+            resolved_jobs.extend(self.resolved_jobs(slot, alert));
         }
+        // Resolved sends are not retried; the alert is gone.
+        outcome.failed += self
+            .send_jobs(resolved_jobs)
+            .await
+            .iter()
+            .filter(|r| !r.ok)
+            .count();
 
-        let mut sent_now = HashSet::new();
+        // Alerts due now: first tries, all in one batch with the retries below
+        let mut due: Vec<(ActiveAlert, AlertMessage)> = Vec::new();
+        let mut jobs = Vec::new();
         if !anomalies.is_empty() {
             info!(
                 rule = %rule_name,
@@ -163,65 +209,91 @@ impl AnomalyRunner {
             );
 
             // Evaluate through alert engine deduplication and cooldown without marking notified yet
-            let alerts = self.alert_engine.evaluate_anomalies(anomalies);
-
-            for alert in alerts {
-                sent_now.insert(alert.key.clone());
-                self.deliver_firing(&alert, &mut outcome).await;
+            for alert in self.alert_engine.evaluate_anomalies(anomalies) {
+                let eligible: Vec<usize> = self
+                    .notifiers
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, n)| alert.severity >= n.min_severity())
+                    .map(|(i, _)| i)
+                    .collect();
+                if eligible.is_empty() {
+                    self.log_only(&alert);
+                    outcome.notified += 1;
+                    continue;
+                }
+                let slot = due.len();
+                let message = AlertMessage::firing(&alert);
+                jobs.extend(eligible.into_iter().map(|notifier| SendJob {
+                    slot,
+                    notifier,
+                    message: message.clone(),
+                }));
+                due.push((alert, message));
             }
         }
 
-        // Retry channels that missed an alert another channel already got
-        outcome.failed += self.retry_pending(rule_name, &sent_now).await;
+        // Channels that missed an alert another channel already got
+        let skip: HashSet<AlertKey> = due.iter().map(|(a, _)| a.key.clone()).collect();
+        let (retry_keys, retry_jobs) = self.pending_jobs(rule_name, &skip, due.len());
+        jobs.extend(retry_jobs);
+
+        let mut per_slot = split_results(due.len() + retry_keys.len(), self.send_jobs(jobs).await);
+        outcome.failed += per_slot
+            .iter()
+            .map(|(_, failed)| failed.len())
+            .sum::<usize>();
+        let retry_results = per_slot.split_off(due.len());
+
+        for ((alert, message), (succeeded, failed)) in due.into_iter().zip(per_slot) {
+            if self.apply_firing(&alert, message, succeeded, failed) {
+                outcome.notified += 1;
+            }
+        }
+        for (key, (succeeded, failed)) in retry_keys.into_iter().zip(retry_results) {
+            self.apply_retry(&key, succeeded, failed);
+        }
 
         outcome
     }
 
-    /// Send a due alert to every notifier whose `min_severity` it meets.
-    async fn deliver_firing(&mut self, alert: &ActiveAlert, outcome: &mut DispatchOutcome) {
-        let eligible: Vec<usize> = self
-            .notifiers
-            .iter()
-            .enumerate()
-            .filter(|(_, n)| alert.severity >= n.min_severity())
-            .map(|(i, _)| i)
-            .collect();
+    /// Log an alert that no notifier takes. Still apply cooldown so log-only
+    /// alerts do not re-log every tick.
+    fn log_only(&mut self, alert: &ActiveAlert) {
+        self.alert_engine.mark_notified(&alert.key);
+        let reason = if self.notifiers.is_empty() {
+            "no notifiers configured"
+        } else {
+            "below every notifier's min_severity"
+        };
+        warn!(
+            rule = %alert.key.rule_name,
+            service = %alert.key.service,
+            severity = ?alert.severity,
+            message = %alert.message,
+            reason,
+            "Alert triggered (not sent)"
+        );
+    }
 
-        if eligible.is_empty() {
-            // Still apply cooldown to log-only alerts so they do not re-log every tick
-            self.alert_engine.mark_notified(&alert.key);
-            outcome.notified += 1;
-            let reason = if self.notifiers.is_empty() {
-                "no notifiers configured"
-            } else {
-                "below every notifier's min_severity"
-            };
-            warn!(
-                rule = %alert.key.rule_name,
-                service = %alert.key.service,
-                severity = ?alert.severity,
-                message = %alert.message,
-                reason,
-                "Alert triggered (not sent)"
-            );
-            return;
-        }
-
-        let message = AlertMessage::firing(alert);
-        let (succeeded, failed) = self.send_to(&eligible, &message).await;
-        outcome.failed += failed.len();
-
+    /// Record a first try. Returns true when the cooldown started.
+    fn apply_firing(
+        &mut self,
+        alert: &ActiveAlert,
+        message: AlertMessage,
+        succeeded: Vec<usize>,
+        failed: Vec<usize>,
+    ) -> bool {
         if succeeded.is_empty() {
             // Nobody got it: cooldown not started, every channel retried next tick.
             if let Some(delivery) = self.deliveries.get_mut(&alert.key) {
                 delivery.pending.clear();
                 delivery.message = message;
             }
-            return;
+            return false;
         }
 
         self.alert_engine.mark_notified(&alert.key);
-        outcome.notified += 1;
         let delivery = self
             .deliveries
             .entry(alert.key.clone())
@@ -233,116 +305,142 @@ impl AnomalyRunner {
         delivery.message = message;
         delivery.delivered.extend(succeeded);
         delivery.pending = failed;
+        true
     }
 
-    /// Resend the last firing message of this rule's alerts to the notifiers
-    /// that failed, skipping alerts sent in full this tick. Returns the
-    /// number of failed sends.
-    async fn retry_pending(&mut self, rule_name: &str, skip: &HashSet<AlertKey>) -> usize {
-        let keys: Vec<AlertKey> = self
+    fn apply_retry(&mut self, key: &AlertKey, succeeded: Vec<usize>, failed: Vec<usize>) {
+        if let Some(delivery) = self.deliveries.get_mut(key) {
+            delivery.delivered.extend(succeeded);
+            delivery.pending = failed;
+        }
+    }
+
+    /// Jobs resending the last firing message of this rule's alerts to the
+    /// notifiers that failed, skipping `skip`. Slots start at `first_slot`,
+    /// one per returned key.
+    fn pending_jobs(
+        &self,
+        rule_name: &str,
+        skip: &HashSet<AlertKey>,
+        first_slot: usize,
+    ) -> (Vec<AlertKey>, Vec<SendJob>) {
+        let mut keys: Vec<AlertKey> = self
             .deliveries
             .iter()
             .filter(|(k, d)| k.rule_name == rule_name && !d.pending.is_empty() && !skip.contains(k))
             .map(|(k, _)| k.clone())
             .collect();
+        keys.sort_by(|a, b| a.service.cmp(&b.service));
 
-        let mut failures = 0;
-        for key in keys {
-            let Some(delivery) = self.deliveries.get(&key) else {
-                continue;
-            };
-            let pending = delivery.pending.clone();
-            let message = delivery.message.clone();
-            let (succeeded, failed) = self.send_to(&pending, &message).await;
-            failures += failed.len();
-            if let Some(delivery) = self.deliveries.get_mut(&key) {
-                delivery.delivered.extend(succeeded);
-                delivery.pending = failed;
-            }
+        let mut jobs = Vec::new();
+        for (i, key) in keys.iter().enumerate() {
+            let delivery = &self.deliveries[key];
+            jobs.extend(delivery.pending.iter().map(|&notifier| SendJob {
+                slot: first_slot + i,
+                notifier,
+                message: delivery.message.clone(),
+            }));
+        }
+        (keys, jobs)
+    }
+
+    /// Retry missed channels for one rule on their own (used when the rule
+    /// check fails). Returns the number of failed sends.
+    async fn retry_pending(&mut self, rule_name: &str, skip: &HashSet<AlertKey>) -> usize {
+        let (keys, jobs) = self.pending_jobs(rule_name, skip, 0);
+        if jobs.is_empty() {
+            return 0;
+        }
+        let per_slot = split_results(keys.len(), self.send_jobs(jobs).await);
+        let failures = per_slot.iter().map(|(_, failed)| failed.len()).sum();
+        for (key, (succeeded, failed)) in keys.into_iter().zip(per_slot) {
+            self.apply_retry(&key, succeeded, failed);
         }
         failures
     }
 
-    /// Tell opted-in notifiers that received the firing message that the
-    /// alert cleared, and forget its delivery state (including retries).
-    /// Returns the number of failed sends; they are not retried.
-    async fn send_resolved(&mut self, alert: &ActiveAlert) -> usize {
+    /// Jobs telling opted-in notifiers that received the firing message that
+    /// the alert cleared. Forgets the alert's delivery state (including retries).
+    fn resolved_jobs(&mut self, slot: usize, alert: &ActiveAlert) -> Vec<SendJob> {
         let Some(delivery) = self.deliveries.remove(&alert.key) else {
-            return 0;
+            return Vec::new();
         };
+        let message = AlertMessage::resolved(alert);
         let mut targets: Vec<usize> = delivery
             .delivered
             .into_iter()
             .filter(|&i| self.notifiers[i].notify_resolved())
             .collect();
-        if targets.is_empty() {
-            return 0;
-        }
         targets.sort_unstable();
-        let (_, failed) = self.send_to(&targets, &AlertMessage::resolved(alert)).await;
-        failed.len()
+        targets
+            .into_iter()
+            .map(|notifier| SendJob {
+                slot,
+                notifier,
+                message: message.clone(),
+            })
+            .collect()
     }
 
-    /// Send `message` to the notifiers at `indices` concurrently. Returns the
-    /// indices that succeeded and those that failed, each in ascending order.
-    async fn send_to(&self, indices: &[usize], message: &AlertMessage) -> (Vec<usize>, Vec<usize>) {
-        let mut set = JoinSet::new();
-        for &idx in indices {
-            let notifier = Arc::clone(&self.notifiers[idx]);
-            let message = message.clone();
-            set.spawn(async move {
-                let result = notifier.send(&message).await;
-                (idx, result)
-            });
+    /// Run every job concurrently, at most `MAX_CONCURRENT_SENDS` at a time,
+    /// so one hung channel does not hold up the others. Every job gets a
+    /// result; a panicked send counts as failed.
+    async fn send_jobs(&self, jobs: Vec<SendJob>) -> Vec<SendResult> {
+        let mut results: Vec<SendResult> = jobs
+            .iter()
+            .map(|j| SendResult {
+                slot: j.slot,
+                notifier: j.notifier,
+                ok: false,
+            })
+            .collect();
+        if jobs.is_empty() {
+            return results;
         }
 
-        let mut succeeded = Vec::new();
-        let mut failed = Vec::new();
+        let permits = Arc::new(Semaphore::new(MAX_CONCURRENT_SENDS));
+        let mut set = JoinSet::new();
+        for (index, job) in jobs.into_iter().enumerate() {
+            let notifier = Arc::clone(&self.notifiers[job.notifier]);
+            let permits = Arc::clone(&permits);
+            set.spawn(async move {
+                let _permit = permits.acquire_owned().await;
+                let message = job.message;
+                match notifier.send(&message).await {
+                    Ok(()) => {
+                        info!(
+                            notifier_kind = notifier.kind(),
+                            notifier_name = notifier.name(),
+                            rule = %message.rule,
+                            service = %message.service,
+                            severity = ?message.severity,
+                            event = ?message.event,
+                            "Sent alert notification"
+                        );
+                        (index, true)
+                    }
+                    Err(e) => {
+                        error!(
+                            notifier_kind = notifier.kind(),
+                            notifier_name = notifier.name(),
+                            rule = %message.rule,
+                            service = %message.service,
+                            event = ?message.event,
+                            error = %e,
+                            "Failed to send alert notification"
+                        );
+                        (index, false)
+                    }
+                }
+            });
+        }
         while let Some(joined) = set.join_next().await {
-            let (idx, result) = match joined {
-                Ok(pair) => pair,
-                Err(e) => {
-                    error!(error = %e, "Notifier task failed");
-                    continue;
-                }
-            };
-            let notifier = &self.notifiers[idx];
-            match result {
-                Ok(()) => {
-                    succeeded.push(idx);
-                    info!(
-                        notifier_kind = notifier.kind(),
-                        notifier_name = notifier.name(),
-                        rule = %message.rule,
-                        service = %message.service,
-                        severity = ?message.severity,
-                        event = ?message.event,
-                        "Sent alert notification"
-                    );
-                }
-                Err(e) => {
-                    failed.push(idx);
-                    error!(
-                        notifier_kind = notifier.kind(),
-                        notifier_name = notifier.name(),
-                        rule = %message.rule,
-                        service = %message.service,
-                        event = ?message.event,
-                        error = %e,
-                        "Failed to send alert notification"
-                    );
-                }
+            match joined {
+                Ok((index, ok)) => results[index].ok = ok,
+                Err(e) => error!(error = %e, "Notifier task failed"),
             }
         }
-        // A panicked task counts as failed so it is retried.
-        for &idx in indices {
-            if !succeeded.contains(&idx) && !failed.contains(&idx) {
-                failed.push(idx);
-            }
-        }
-        succeeded.sort_unstable();
-        failed.sort_unstable();
-        (succeeded, failed)
+        results
     }
 
     pub async fn run(&mut self) -> Result<(), Box<dyn std::error::Error>> {
@@ -829,6 +927,45 @@ url = "{}"
                 "[Stratum] Resolved: Error Spike on db".to_string(),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn test_hung_channel_costs_one_timeout_per_tick_not_one_per_alert() {
+        let ntfy = FakeServer::start(vec![200], "{}").await;
+        let hung = FakeServer::silent().await;
+        let config = config_with_notifiers(&format!(
+            r#"
+[[notifiers]]
+type = "ntfy"
+url = "{}"
+topic = "alerts-topic"
+
+[[notifiers]]
+type = "discord"
+webhook_url = "{}"
+"#,
+            ntfy.url(""),
+            hung.url("/api/webhooks/1/abc")
+        ));
+        let mut runner = test_runner(config);
+        let started = std::time::Instant::now();
+        let tick = runner
+            .handle_rule_anomalies(
+                "Error Spike",
+                vec![
+                    sample_anomaly("Error Spike", "api"),
+                    sample_anomaly("Error Spike", "db"),
+                    sample_anomaly("Error Spike", "web"),
+                ],
+            )
+            .await;
+        let elapsed = started.elapsed();
+        assert_eq!(tick, outcome(3, 3, 0));
+        assert_eq!(ntfy.count(), 3);
+        assert!(elapsed < Duration::from_secs(15), "took {elapsed:?}");
+        // Each alert now owes Discord a retry
+        assert_eq!(runner.deliveries.len(), 3);
+        assert!(runner.deliveries.values().all(|d| d.pending == vec![1]));
     }
 
     #[tokio::test]

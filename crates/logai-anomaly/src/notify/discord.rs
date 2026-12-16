@@ -24,6 +24,20 @@ pub struct DiscordNotifier {
 struct DiscordMessage {
     username: &'static str,
     embeds: Vec<DiscordEmbed>,
+    /// `{"parse": []}`: never ping anyone, whatever the text says.
+    allowed_mentions: AllowedMentions,
+}
+
+#[derive(Serialize)]
+struct AllowedMentions {
+    parse: [&'static str; 0],
+}
+
+/// Break `@everyone`, `@here`, `<@id>`, `<@&role>` and similar so text from
+/// log content cannot mention anyone even if a client ignores
+/// `allowed_mentions`. A zero-width space after each `@` keeps it readable.
+fn defuse_mentions(text: &str) -> String {
+    text.replace('@', "@\u{200B}")
 }
 
 #[derive(Serialize)]
@@ -72,13 +86,16 @@ impl DiscordNotifier {
         DiscordMessage {
             username: "Stratum",
             embeds: vec![DiscordEmbed {
-                title: truncate_chars(&alert.title(), TITLE_LIMIT),
-                description: truncate_chars(&alert.body_text(), DESCRIPTION_LIMIT),
+                title: truncate_chars(&defuse_mentions(&alert.title()), TITLE_LIMIT),
+                description: truncate_chars(
+                    &defuse_mentions(&alert.body_text()),
+                    DESCRIPTION_LIMIT,
+                ),
                 color,
                 fields: vec![
                     DiscordField {
                         name: "Service",
-                        value: truncate_chars(&alert.service, FIELD_LIMIT),
+                        value: truncate_chars(&defuse_mentions(&alert.service), FIELD_LIMIT),
                         inline: true,
                     },
                     DiscordField {
@@ -92,6 +109,7 @@ impl DiscordNotifier {
                     text: "Stratum Anomaly Detection",
                 },
             }],
+            allowed_mentions: AllowedMentions { parse: [] },
         }
     }
 }
@@ -116,7 +134,7 @@ impl Notifier for DiscordNotifier {
             &self.client,
             KIND,
             &self.webhook_url,
-            &[],
+            &reqwest::header::HeaderMap::new(),
             &body,
             &self.scrubber,
         )
@@ -170,6 +188,28 @@ mod tests {
         assert_eq!(embed["fields"][1]["value"], "Warning");
         assert_eq!(embed["timestamp"], msg.fired_at.to_rfc3339());
         assert_eq!(embed["footer"]["text"], "Stratum Anomaly Detection");
+        assert_eq!(json["allowed_mentions"]["parse"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn mentions_in_log_text_are_defused() {
+        let mut msg = sample_message(Severity::Critical);
+        msg.message = "boom @everyone @here <@123> <@&456>".into();
+        msg.rule = "rule @here".into();
+        msg.service = "svc@everyone".into();
+        let json = serde_json::to_value(DiscordNotifier::build_message(&msg)).unwrap();
+        let text = json.to_string();
+        for raw in ["@everyone", "@here", "<@123>", "<@&456>"] {
+            assert!(!text.contains(raw), "{raw} left in {text}");
+        }
+        let embed = &json["embeds"][0];
+        assert!(
+            embed["description"]
+                .as_str()
+                .unwrap()
+                .contains("@\u{200B}everyone")
+        );
+        assert_eq!(json["allowed_mentions"]["parse"], serde_json::json!([]));
     }
 
     #[test]

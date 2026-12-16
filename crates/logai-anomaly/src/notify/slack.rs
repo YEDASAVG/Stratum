@@ -170,7 +170,7 @@ impl Notifier for SlackNotifier {
             &self.client,
             KIND,
             &self.webhook_url,
-            &[],
+            &reqwest::header::HeaderMap::new(),
             &body,
             &self.scrubber,
         )
