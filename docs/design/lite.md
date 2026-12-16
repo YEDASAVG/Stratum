@@ -128,6 +128,16 @@ The landed file also has a short doc comment on every public item; the code belo
 
 ```rust
 //! Storage interfaces shared by Full (ClickHouse + Qdrant) and Lite (SQLite).
+//!
+//! Rules every backend follows:
+//!
+//! - Read your writes: a write is visible to every later call once it has
+//!   returned `Ok` (Qdrant writes use `wait = true`, counts are exact,
+//!   ClickHouse inserts are never fire-and-forget async inserts).
+//! - Delivery is at least once: callers retry failed calls, so a retried
+//!   `insert_batch` may store some rows twice. Nothing deduplicates logs.
+//! - Every time given to a store (bounds, cutoffs, `now`) is truncated to
+//!   whole milliseconds before it is compared, the same as stored times.
 
 use std::collections::HashSet;
 
@@ -154,15 +164,25 @@ pub const MAX_SEARCH_LIMIT: usize = 500;
 pub type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
 pub type StoreResult<T> = Result<T, StoreError>;
 
+/// The split between `Unavailable` and `Backend` decides whether the ingest
+/// pipeline waits and retries (`Unavailable`) or starts isolating bad rows
+/// (`Backend`), so overload must never be reported as `Backend`.
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
-    /// Cannot reach the backend, or it timed out. Safe to retry later.
+    /// The backend cannot serve the call right now; the same call should
+    /// work later. Network errors, timeouts, overload and resource limits:
+    /// ClickHouse error codes 159 (timeout), 202 (too many simultaneous
+    /// queries), 241 (memory limit), 252 (too many parts); Qdrant
+    /// `UNAVAILABLE`, `RESOURCE_EXHAUSTED`, `DEADLINE_EXCEEDED` (and HTTP
+    /// 429/502/503/504); SQLite `BUSY`, `LOCKED`, `FULL`, `IOERR`.
     #[error("storage unavailable: {0}")]
     Unavailable(#[source] BoxError),
     /// The caller passed something the store cannot accept. Do not retry.
     #[error("invalid input: {0}")]
     InvalidInput(String),
-    /// The backend answered with an error. The same call may fail again.
+    /// The backend rejected the request itself (bad data, schema mismatch,
+    /// constraint failure). The same call will likely fail again. Anything
+    /// not clearly caused by the request is `Unavailable` instead.
     #[error("storage error: {0}")]
     Backend(#[source] BoxError),
     /// The store was shut down.
@@ -222,6 +242,9 @@ pub struct LogQuery {
     /// Keyword search on the message. Split on whitespace; every word must
     /// appear, case-insensitive, as a whole word or as the start of a word.
     /// Characters with meaning in a query language are taken literally.
+    /// A word with no letters or digits matches nothing. Only whitespace
+    /// means no text filter. Full (substring match) may return more rows
+    /// than Lite (FTS5 word match) for the same words.
     pub text: Option<String>,
     /// 0 returns an empty list. Values above MAX_QUERY_LIMIT are clamped.
     pub limit: u32,
@@ -270,7 +293,7 @@ pub struct BucketQuery {
     /// Only rows with timestamp > since (strict). No upper bound.
     pub since: DateTime<Utc>,
     /// Bucket width in seconds, aligned to the Unix epoch.
-    /// 300 reproduces ClickHouse toStartOfFiveMinutes.
+    /// 300 reproduces ClickHouse toStartOfFiveMinutes. 0 is InvalidInput.
     pub bucket_secs: u32,
     /// Leave out buckets whose metric value is 0. Buckets without any rows
     /// never exist, with or without this flag.
@@ -365,6 +388,8 @@ pub struct VectorFilter {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct VectorHit {
+    /// Point id. A v0.2.0 Qdrant point, whose id is the log UUID, reports
+    /// `logai_embed::point_id_for_log(uuid)`.
     pub id: u64,
     /// Cosine similarity in [-1, 1]; higher is closer.
     pub score: f32,
@@ -385,9 +410,12 @@ pub trait VectorStore: Send + Sync + 'static {
     /// Which of `ids` exist.
     async fn existing_ids(&self, ids: &[u64]) -> StoreResult<HashSet<u64>>;
 
+    /// Several touches of one id in one call all count (occurrences add up,
+    /// newest time wins).
     async fn touch(&self, touches: Vec<VectorTouch>) -> StoreResult<()>;
 
     /// Up to `limit` hits (clamped to MAX_SEARCH_LIMIT), best first.
+    /// `limit` 0 returns an empty list.
     async fn search(
         &self,
         vector: &[f32],
@@ -407,6 +435,8 @@ Notes for implementers:
 
 - ClickHouse and Qdrant errors must not carry URLs (they can hold credentials). Wrap with the URL stripped, the same way `crates/logai-anomaly/src/slack.rs:87` uses `without_url()`.
 - `insert_batch` with an empty slice is a no-op returning `Ok(())`.
+- Error mapping follows the `StoreError` docs: overload and resource limits are `Unavailable`, never `Backend`, so the pipeline's "three `Backend` errors, then row by row" rule (section 5.3) never drops logs because the backend is busy.
+- Read your writes, at-least-once delivery and millisecond truncation of every time argument are part of the contract (module docs above).
 - A row exactly at `since` is included by `query` and excluded by `metric_value` and `bucket_stats`. This matches today's SQL (`gte` in Qdrant filters, `timestamp > now() - ...` in ClickHouse).
 
 ### 3.3 Sink trait in `logai-core` (P0)
@@ -440,6 +470,8 @@ pub enum SinkError {
 /// ChannelSink (Lite), HttpSink (`stratum collect`).
 #[async_trait]
 pub trait LogSink: Send + Sync + 'static {
+    /// Queue or deliver every entry, all or nothing. The batch is consumed
+    /// even on error: a caller that retries must keep its own copy (clone first).
     async fn send(&self, entries: Vec<LogEntry>) -> Result<(), SinkError>;
 }
 ```
@@ -465,7 +497,9 @@ Each case gets a brand-new empty store from the closure (SQLite: a temp director
 
 Contract details the suite pins down:
 
-- `text` that is only whitespace means no text filter. Matching may be wider than "start of a word" (ClickHouse substring search passes); the suite checks whole words, prefixes, AND, and that hostile input (also `%`, `_`, `(`, `NOT`, `OR`) neither errors nor matches every row.
+- `text` that is only whitespace means no text filter. A word with no letters or digits matches nothing (L05 checks `"`, `*`, `-`, `%`, `_`, `' OR 1=1 --` and others return no rows). Other matching may be wider than "start of a word" (ClickHouse substring search passes); the suite checks whole words, prefixes, AND, and that other hostile input (`NEAR`, `NOT`, `OR`, `connection*`) neither errors nor matches every row.
+- `search` with `limit` 0 returns an empty list (V02); `bucket_secs` 0 is `InvalidInput` (L09).
+- Two touches of one id in one `touch` call both count (V06).
 - `LogStats::storage_bytes` is not checked.
 - Point ids above `i64::MAX` round trip (`u64::MAX - 6` and `1 << 63` are in the fixtures), which matters for SQLite's signed ids.
 - `VectorPayload::timestamp` is cut to milliseconds on `upsert` and `touch`, like log timestamps.
@@ -490,6 +524,7 @@ LogStore cases:
 | L12 | A 16 KiB message and non-ASCII service names round trip. |
 | L13 | Four concurrent writers and readers for 2 seconds produce no errors and the final count is exact. |
 | L14 | `ensure_ready` twice is fine. |
+| L15 | Bounds with a sub-millisecond part are truncated: `since = t + 500 ns` includes the row at `t`; `delete_older_than(t + 500 ns)` keeps it. |
 
 VectorStore cases:
 
@@ -505,6 +540,7 @@ VectorStore cases:
 | V08 | Wrong dimension in `upsert` or `search` is `InvalidInput`. |
 | V09 | Score is cosine similarity: orthogonal unit vectors about 0, opposite about -1. |
 | V10 | `ensure_ready` twice is fine. |
+| V11 | Payload time bounds work to the millisecond: a point at `base + 1500 ms` is excluded by `until = base + 1 s`, included by `since = base + 1200 ms` and by `since = base + 1500 ms + 300 ns`, and kept by `delete_older_than(base + 1200 ms)`. Whole-second filters fail this case. |
 
 ### 3.5 Call sites to move (complete inventory)
 
@@ -593,7 +629,10 @@ impl QdrantVectorStore { pub fn new(url: &str, collection: &str) -> StoreResult<
 - `text` search: one `positionCaseInsensitiveUTF8(message, ?) > 0` per word, bound parameters only.
 - `bucket_stats`: the SQL of `crates/logai-anomaly/src/detection.rs:291-319` with `toStartOfInterval(timestamp, INTERVAL ? SECOND)` and `HAVING val > 0` when `skip_zero_buckets`.
 - `delete_older_than`: `DELETE FROM logs WHERE timestamp < ?` (lightweight delete, ClickHouse 23.3+; Compose pins 24.1). Full runs it only if `STRATUM_RETENTION_DAYS` is set (default unset: no change from today).
-- Qdrant point ids become `u64` (`logai_embed::point_id_for_log(uuid)` without dedup). Existing UUID points stay readable; ids are never read back by callers. Payload keeps the v0.2.0 keys and adds `occurrences`; reading an old point defaults `occurrences` to 1. Filters use `timestamp_unix` as today. `touch` is read-modify-write via `get_points` plus `set_payload`.
+- Qdrant point ids become `u64` (`logai_embed::point_id_for_log(uuid)` without dedup). Existing UUID points stay readable; ids are never read back by callers. A UUID point found by `search` reports `point_id_for_log(uuid)` as its `VectorHit::id`. Payload keeps the v0.2.0 keys and adds `occurrences`; reading an old point defaults `occurrences` to 1.
+- `timestamp_unix` is now written as float seconds with milliseconds (`timestamp_millis() as f64 / 1000.0`), and every filter and delete bound is computed the same way, so bounds work to the millisecond (V11). v0.2.0 wrote integer seconds; those old points still compare correctly against float bounds (at whole-second precision).
+- `touch` is read-modify-write via `get_points` plus `set_payload`; touches of the same id inside one call are merged first (occurrences summed, newest timestamp and its log_id kept).
+- All writes use `wait = true` and counts use `exact = true` (read your writes). ClickHouse inserts are awaited to completion; no async inserts without wait.
 
 ---
 
@@ -801,12 +840,14 @@ impl Embedder {
 pub fn embedding_text(service: &str, level: LogLevel, message: &str) -> String; // "service:{} level:{:?} {}"
 pub fn normalize_message(message: &str) -> String;
 pub fn dedup_id(service: &str, level: LogLevel, message: &str) -> u64;
-pub fn point_id_for_log(id: Uuid) -> u64; // first 8 bytes, big-endian
+pub fn point_id_for_log(id: Uuid) -> u64; // xxh3_64 (seed 0) of the 16 UUID bytes; golden-tested
 ```
 
 `cache_dir: None` means fastembed's default, which honours `FASTEMBED_CACHE_DIR` (the existing Dockerfile sets it). The API maps `NotReady` and `LoadFailed` to HTTP 503 with the message.
 
 Dependencies: `logai-core`, `fastembed = "5"`, `regex`, `thiserror`, `tokio` (`rt`, `sync`), `tracing`, `uuid`, `xxhash-rust = { version = "0.8", features = ["xxh3"] }`. Dev: itself with `test-util`, and `logai-store` for the `DIM` test (no normal dependency on `logai-store`, as in section 2.1).
+
+A panic inside the model loader is caught: `spawn_load` turns it into `Failed("model loader panicked: ...")` and retries like any other failure (`load` returns it as `LoadFailed`). `point_id_for_log` hashes all 16 bytes so v7 UUIDs (timestamp first) still spread out; it is stored data, so it is fixed by golden tests.
 
 Measured: model files 87 MB, 256 texts embedded in 180 ms on this machine, vectors are unit length (Appendix A.4).
 
@@ -853,7 +894,7 @@ pub async fn retention_loop(logs: Arc<dyn LogStore>, vectors: Arc<dyn VectorStor
 
 Two stages so slow embedding never delays storage:
 
-1. **Store stage.** `rx.recv_many(&mut buf, batch_max)` with `batch_linger`, then `logs.insert_batch`. `Unavailable`: retry with backoff (1 s doubling to 30 s) holding the batch; the queue fills and backpressure reaches the sources. `Backend` three times in a row: insert rows one by one and drop only the failing rows, logged at `error` with the log id. Then `try_send` the batch's (id, service, level, message, timestamp) to the embed stage; if its queue is full, count `embed_dropped` and move on.
+1. **Store stage.** `rx.recv_many(&mut buf, batch_max)` with `batch_linger`, then `logs.insert_batch`. `Unavailable`: retry with backoff (1 s doubling to 30 s) holding the batch; the queue fills and backpressure reaches the sources. `Backend` three times in a row: insert rows one by one and drop only the failing rows, logged at `error` with the log id. `Backend` means the request itself was rejected; overload and resource limits are `Unavailable` (see `StoreError`), so a busy backend only slows ingest and never drops rows. A retry after a timeout may store a batch twice (at-least-once, section 3.2). Then `try_send` the batch's (id, service, level, message, timestamp) to the embed stage; if its queue is full, count `embed_dropped` and move on.
 2. **Embed stage.** For each batch of up to `embed_batch`: compute ids (dedup id or `point_id_for_log`). Ids in the LRU: add to the pending occurrence count; send a `touch` at most once per `touch_interval` per id. Other ids: `existing_ids`; existing ones are touched and cached; new ones are embedded with `embedding_text` and `upsert`ed with `occurrences` = repeats inside the batch.
 
 Per-entry logging is `debug`, never `info` (today the API and worker log every entry at info: `crates/logai-api/src/handlers/ingest.rs:24-29`, `crates/logai-worker/src/main.rs:69-74`). With a collector that could see Stratum's own output, info per entry would be a feedback loop.
