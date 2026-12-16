@@ -24,10 +24,12 @@ baseline_window_minutes = 60
 severity = "warning"
 cooldown_minutes = 10
 
-#example rule 2:  Service down Detection (threshold-based)
+# Example rule 2: Service Down Detection (threshold-based)
+# Disabled by default because it monitors placeholder service names.
+# Replace `services` with your own service names before setting `enabled = true`.
 [[rules]]
 name = "Service Down"
-enabled = true
+enabled = false
 services = ["payment-service", "auth-service"]
 
 [rules.detection]

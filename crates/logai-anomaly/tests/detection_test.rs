@@ -7,6 +7,7 @@ use logai_anomaly::slack::SlackClient;
 use uuid::Uuid;
 
 #[tokio::test]
+#[ignore = "requires a live ClickHouse instance on localhost:8123"]
 async fn test_detect_error_spike() {
     // Clickhouse connect
     let client = Client::default()
@@ -85,9 +86,11 @@ async fn test_alert_engine() {
     // process
     let alerts = engine.process_anomalies(vec![anomaly.clone()]);
     println!("First time: {} alerts", alerts.len());
+    assert_eq!(alerts.len(), 1);
 
     let alert2 = engine.process_anomalies(vec![anomaly]);
     println!("Second Time: {} alerts (should be 0)", alert2.len());
+    assert_eq!(alert2.len(), 0);
 }
 
 #[tokio::test]

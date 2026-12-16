@@ -68,11 +68,12 @@ in OrderProcessor.java line 234.
 git clone https://github.com/YEDASAVG/Stratum.git
 cd Stratum
 
-# 2. Run setup
-./setup.sh  # For Groq (will ask for API key)
+# 2. Run setup (prompts to choose Groq or local Ollama)
+./setup.sh
 
-# Or for local-only with Ollama:
-# Set LLM_PROVIDER=ollama in .env (see Configuration section)
+# Or run non-interactively:
+# LLM_PROVIDER=ollama ./setup.sh          # Local Ollama (no API key)
+# GROQ_API_KEY=gsk_... ./setup.sh         # Groq cloud
 
 # 3. Open your browser
 # Dashboard: http://localhost:3001
@@ -112,12 +113,11 @@ Even though none of them contain "database connection issues"!
 
 ### 🚨 Automatic Anomaly Detection
 
-Stratum watches your logs 24/7 and alerts you when:
-- Error rate spikes (5x normal)
-- New error patterns appear
-- Service goes quiet (volume drop)
+The `anomaly` service watches ClickHouse logs on a schedule using rules in `config/anomaly-rules.toml` and alerts you when:
+- Error counts, error rates, or log volume spike above baseline (statistical rules)
+- Metrics cross a configured threshold, such as a service going quiet (volume drop)
 
-Get alerts in Slack before users complain.
+Set `SLACK_WEBHOOK_URL` to receive alerts in Slack.
 
 ### 📊 Beautiful Dashboard
 
@@ -473,7 +473,7 @@ OLLAMA_URL=http://host.docker.internal:11434  # Use this for Docker
 OLLAMA_MODEL=llama3.2  # or any model you have pulled
 ```
 
-> **Note:** Use `host.docker.internal` when running in Docker. Use `localhost` only for local development outside Docker.
+> **Note:** Use `host.docker.internal` when running in Docker. Use `localhost` only for local development outside Docker. On Linux, Ollama listens on `127.0.0.1` by default, so start it listening on `0.0.0.0` (`OLLAMA_HOST=0.0.0.0 ollama serve`, or set `OLLAMA_HOST=0.0.0.0` in its systemd service) for Docker containers to reach it.
 
 Make sure Ollama is running locally with a model:
 ```bash
@@ -530,8 +530,19 @@ LOGAI_API_KEY=your-secret-key
 # Logs sent to the LLM per answer (default 25)
 LOGAI_MAX_CONTEXT_LOGS=25
 
-# Slack alerts
+# Anomaly alerts in Slack (optional)
+# Setting a non-empty webhook enables Slack in the anomaly runner and overrides
+# [slack] in config/anomaly-rules.toml. Leave blank to keep the TOML settings.
 SLACK_WEBHOOK_URL=https://hooks.slack.com/...
+
+# Optional: path to anomaly rules file (default: config/anomaly-rules.toml)
+# ANOMALY_CONFIG=config/anomaly-rules.toml
+```
+
+In Docker, the `anomaly` service runs `anomaly-runner` automatically and mounts `./config` read-only, so edits to `config/anomaly-rules.toml` (check interval, rules, and per-rule cooldowns) apply on restart. To run it outside Docker:
+
+```bash
+RUST_LOG=info cargo run -p logai-anomaly --bin anomaly-runner
 ```
 
 ---

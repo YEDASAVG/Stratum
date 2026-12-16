@@ -30,7 +30,9 @@ RUN mkdir -p crates/logai-core/src && echo "pub fn dummy() {}" > crates/logai-co
 RUN mkdir -p crates/logai-api/src && echo "fn main() {}" > crates/logai-api/src/main.rs
 RUN mkdir -p crates/logai-cli/src && echo "fn main() {}" > crates/logai-cli/src/main.rs
 RUN mkdir -p crates/logai-worker/src && echo "fn main() {}" > crates/logai-worker/src/main.rs
-RUN mkdir -p crates/logai-anomaly/src && echo "pub fn dummy() {}" > crates/logai-anomaly/src/lib.rs
+RUN mkdir -p crates/logai-anomaly/src/bin \
+    && echo "pub fn dummy() {}" > crates/logai-anomaly/src/lib.rs \
+    && echo "fn main() {}" > crates/logai-anomaly/src/bin/anomaly-runner.rs
 RUN mkdir -p crates/logai-rag/src && echo "pub fn dummy() {}" > crates/logai-rag/src/lib.rs
 
 # Build dependencies only (cached layer)
@@ -45,7 +47,7 @@ RUN touch crates/logai-core/src/lib.rs
 RUN touch crates/logai-api/src/main.rs
 RUN touch crates/logai-cli/src/main.rs
 RUN touch crates/logai-worker/src/main.rs
-RUN touch crates/logai-anomaly/src/lib.rs
+RUN touch crates/logai-anomaly/src/lib.rs crates/logai-anomaly/src/bin/anomaly-runner.rs
 RUN touch crates/logai-rag/src/lib.rs
 
 # Build release binaries
@@ -71,6 +73,7 @@ COPY --from=builder /app/target/release/logai-worker /app/
 COPY --from=builder /app/target/release/logai /app/
 COPY --from=builder /app/target/release/logai-simulate /app/
 COPY --from=builder /app/target/release/logai-stress /app/
+COPY --from=builder /app/target/release/anomaly-runner /app/
 
 # Copy config files
 COPY --from=builder /app/config/ /app/config/

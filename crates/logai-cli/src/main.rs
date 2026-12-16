@@ -854,10 +854,13 @@ async fn show_alerts(
             }
         }
         _ => {
-            // No API endpoint yet - show message
-            println!("  {} Alert API not available", "⚠".yellow());
+            println!(
+                "  {} Could not reach the alerts API at {}",
+                "⚠".yellow(),
+                api_url
+            );
             println!();
-            println!("  Run the anomaly runner to detect alerts:");
+            println!("  To run background anomaly detection and Slack alerts directly:");
             println!(
                 "  {}",
                 "RUST_LOG=info cargo run -p logai-anomaly --bin anomaly-runner".dimmed()
@@ -940,11 +943,17 @@ async fn check_anomalies(
             }
         }
         _ => {
-            // No API - show how to run detection
-            println!("  {} Anomaly API not available", "⚠".yellow());
+            println!(
+                "  {} Could not reach the anomalies API at {}",
+                "⚠".yellow(),
+                api_url
+            );
             println!();
-            println!("  To check anomalies, ensure the API has /api/anomalies endpoint");
-            println!("  or run: {}", "cargo test -p logai-anomaly".dimmed());
+            println!("  Ensure the API server is running, or run the anomaly runner directly:");
+            println!(
+                "  {}",
+                "RUST_LOG=info cargo run -p logai-anomaly --bin anomaly-runner".dimmed()
+            );
         }
     }
 

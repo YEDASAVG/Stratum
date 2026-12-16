@@ -64,6 +64,8 @@ services:
       dockerfile: Dockerfile
     ports:
       - "3000:3000"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     environment:
       - PORT=3000
       - RUST_LOG=info
@@ -71,7 +73,7 @@ services:
       - QDRANT_URL=http://qdrant:6334
       - CLICKHOUSE_URL=http://clickhouse:8123
       - LLM_PROVIDER=${LLM_PROVIDER:-groq}
-      - GROQ_API_KEY=${GROQ_API_KEY}
+      - GROQ_API_KEY=${GROQ_API_KEY:-}
       - GROQ_MODEL=${GROQ_MODEL:-openai/gpt-oss-20b}
       - OLLAMA_URL=${OLLAMA_URL:-http://host.docker.internal:11434}
       - OLLAMA_MODEL=${OLLAMA_MODEL:-llama3.2:3b}
@@ -109,6 +111,26 @@ services:
     depends_on:
       api:
         condition: service_healthy
+    restart: unless-stopped
+
+  # Anomaly Detection & Alerting Runner
+  anomaly:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    environment:
+      - RUST_LOG=info
+      - CLICKHOUSE_URL=http://clickhouse:8123
+      - ANOMALY_CONFIG=${ANOMALY_CONFIG:-config/anomaly-rules.toml}
+      - SLACK_WEBHOOK_URL=${SLACK_WEBHOOK_URL:-}
+    volumes:
+      - ./config:/app/config:ro
+    command: ["./anomaly-runner"]
+    depends_on:
+      clickhouse:
+        condition: service_healthy
+      worker:
+        condition: service_started
     restart: unless-stopped
 
   # Log Simulator (generates sample logs)

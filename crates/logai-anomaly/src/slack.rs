@@ -4,6 +4,10 @@ use crate::alerting::ActiveAlert;
 use crate::config::Severity;
 use reqwest::Client;
 use serde::Serialize;
+use std::time::Duration;
+
+const DEFAULT_SLACK_TIMEOUT: Duration = Duration::from_secs(10);
+const DEFAULT_SLACK_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 // Slack client for sending alerts
 pub struct SlackClient {
@@ -39,38 +43,56 @@ struct SlackField {
 }
 
 impl SlackClient {
-    // create a new Slack client
+    // create a new Slack client with a default HTTP timeout
     pub fn new(webhook_url: String, enabled: bool) -> Self {
+        Self::with_timeout(webhook_url, enabled, DEFAULT_SLACK_TIMEOUT)
+    }
+
+    // create a Slack client with an explicit HTTP timeout
+    pub fn with_timeout(webhook_url: String, enabled: bool, timeout: Duration) -> Self {
+        let client = Client::builder()
+            .connect_timeout(DEFAULT_SLACK_CONNECT_TIMEOUT.min(timeout))
+            .timeout(timeout)
+            .build()
+            .unwrap_or_else(|_| Client::new());
+
         Self {
-            client: Client::new(),
+            client,
             webhook_url,
             enabled,
         }
     }
 
-    // send an alert to stack
+    // send an alert to Slack
     pub async fn send_alert(&self, alert: &ActiveAlert) -> Result<(), Box<dyn std::error::Error>> {
-        //skip if disabled
+        // skip if disabled
         if !self.enabled {
             return Ok(());
         }
+
+        if self.webhook_url.trim().is_empty() {
+            return Err("Slack is enabled but webhook_url is empty".into());
+        }
+
         // build the message
         let message = self.build_message(alert);
 
-        // send to slack
+        // send to slack (strip webhook URL from any transport error so secrets are never logged)
         let response = self
             .client
             .post(&self.webhook_url)
             .json(&message)
             .send()
-            .await?;
+            .await
+            .map_err(|e| e.without_url())?;
 
         // Check response
         if response.status().is_success() {
             Ok(())
         } else {
+            let status = response.status();
             let error_text = response.text().await.unwrap_or_default();
-            Err(format!("Slack API error: {}", error_text).into())
+            Err(format!("Slack API error ({}): {}", status, error_text).into())
         }
     }
 
@@ -104,7 +126,7 @@ impl SlackClient {
                         short: true,
                     },
                 ],
-                footer: "LogAI Anomaly Detection".to_string(),
+                footer: "Stratum Anomaly Detection".to_string(),
                 ts: alert.firing_at.timestamp(),
             }],
         }
@@ -117,5 +139,62 @@ impl SlackClient {
             Severity::Warning => "warning".to_string(),
             Severity::Info => "good".to_string(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::alerting::{AlertKey, AlertState};
+    use chrono::Utc;
+    use uuid::Uuid;
+
+    fn sample_alert() -> ActiveAlert {
+        ActiveAlert {
+            id: Uuid::new_v4(),
+            key: AlertKey {
+                rule_name: "Error Spike".to_string(),
+                service: "payment-api".to_string(),
+            },
+            state: AlertState::Firing,
+            severity: Severity::Warning,
+            message: "Error count spike".to_string(),
+            firing_at: Utc::now(),
+            last_notified_at: Utc::now(),
+            acknowledged_at: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn test_disabled_slack_client_is_noop() {
+        let client = SlackClient::new(String::new(), false);
+        assert!(client.send_alert(&sample_alert()).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_enabled_slack_client_empty_url_errors() {
+        let client = SlackClient::new("   ".to_string(), true);
+        let err = client.send_alert(&sample_alert()).await.unwrap_err();
+        assert!(err.to_string().contains("webhook_url is empty"));
+    }
+
+    #[tokio::test]
+    async fn test_transport_error_redacts_webhook_url() {
+        let secret = "SECRET_TOKEN_98765";
+        let client = SlackClient::with_timeout(
+            format!("http://127.0.0.1:1/services/{secret}"),
+            true,
+            Duration::from_secs(2),
+        );
+        let err = client.send_alert(&sample_alert()).await.unwrap_err();
+        assert!(!err.to_string().contains(secret));
+    }
+
+    #[test]
+    fn test_slack_message_uses_stratum_footer() {
+        let client = SlackClient::new(String::new(), false);
+        let msg = client.build_message(&sample_alert());
+        assert_eq!(msg.attachments.len(), 1);
+        assert_eq!(msg.attachments[0].footer, "Stratum Anomaly Detection");
     }
 }

@@ -2183,6 +2183,7 @@ dependencies = [
  "chrono",
  "clickhouse",
  "dotenv",
+ "dotenvy",
  "logai-core",
  "reqwest 0.13.2",
  "serde",
@@ -2190,6 +2191,7 @@ dependencies = [
  "tokio",
  "toml",
  "tracing",
+ "tracing-subscriber",
  "uuid",
 ]
 
