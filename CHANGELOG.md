@@ -5,6 +5,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+- Bundled Ollama option: an `ollama` service behind the `ollama` Compose profile, with a persistent model volume and a health check. `./setup.sh` now offers three choices (Ollama on this machine, Ollama in Docker, Groq cloud); the Docker choice writes `COMPOSE_PROFILES=ollama` and `OLLAMA_URL=http://ollama:11434` to `.env` and downloads the model after the stack starts ([#14](https://github.com/YEDASAVG/Stratum/issues/14)).
+- `docker-compose.gpu.yml` override to run the bundled Ollama on an NVIDIA GPU ([#14](https://github.com/YEDASAVG/Stratum/issues/14)).
+- Startup model check: with Ollama selected, the API checks `/api/tags` once at startup and logs what to do if Ollama is unreachable or the model is not pulled. It never blocks or stops startup ([#14](https://github.com/YEDASAVG/Stratum/issues/14)).
+- `OLLAMA_NUM_CTX` (default 8192). Ollama's own smaller default silently cut long chat prompts ([#14](https://github.com/YEDASAVG/Stratum/issues/14)).
+- The dashboard shows the active LLM provider and model instead of always saying "Groq" ([#14](https://github.com/YEDASAVG/Stratum/issues/14)).
+
+### Changed
+- Ollama is now the default LLM provider everywhere (code, Docker Compose, `.env.example`, setup scripts), so Stratum works fully offline out of the box. Groq stays fully supported as an opt-in cloud choice with `LLM_PROVIDER=groq`. Unknown or empty `LLM_PROVIDER` values now mean Ollama ([#14](https://github.com/YEDASAVG/Stratum/issues/14)).
+- Clearer chat errors: when Ollama is unreachable, the model is missing, or Groq is selected without `GROQ_API_KEY`, `/api/chat` and `/api/ask` answer with HTTP 503 and a short fix (for example `Run: ollama pull llama3.2:3b`) instead of an opaque 500 ([#14](https://github.com/YEDASAVG/Stratum/issues/14)).
+- Selecting Groq without an API key no longer crashes the API at startup. It logs the problem, search and the dashboard keep working, and chat returns the 503 hint ([#14](https://github.com/YEDASAVG/Stratum/issues/14)).
+- The dashboard Docker image pins pnpm 10.8.1 instead of the latest release, for reproducible builds.
+
 ### Fixed
 - The dashboard now works when opened from another machine. The browser calls the dashboard's own `/api` routes and the dashboard server forwards them to the API, so no host or IP is baked into the build and `STRATUM_HOST` is no longer needed ([#12](https://github.com/YEDASAVG/Stratum/issues/12)).
 - The dashboard sends `LOGAI_API_KEY` to the API when it is set, so turning on the API key no longer breaks the dashboard. The key stays on the server ([#12](https://github.com/YEDASAVG/Stratum/issues/12)).
@@ -13,9 +26,6 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - The dashboard only forwards the API calls it uses (reading logs, search, stats, anomalies, services and chat). Log ingestion and every other route return 404 or 405 through port 3001, and chat requests over 64 KB are refused ([#12](https://github.com/YEDASAVG/Stratum/issues/12)).
 - Other websites cannot use the dashboard to reach the API: cross-site requests get a 403 and chat only accepts `application/json` ([#12](https://github.com/YEDASAVG/Stratum/issues/12)).
 - New optional `DASHBOARD_ALLOWED_HOSTS` setting: the dashboard refuses requests for any other host name, which blocks DNS rebinding ([#12](https://github.com/YEDASAVG/Stratum/issues/12)).
-
-### Changed
-- The dashboard Docker image pins pnpm 10.8.1 instead of the latest release, for reproducible builds.
 
 ## [0.1.0] - 2026-12-16
 

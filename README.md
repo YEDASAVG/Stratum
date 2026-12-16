@@ -64,8 +64,8 @@ in OrderProcessor.java line 234.
 
 ### Prerequisites
 - [Docker](https://docs.docker.com/get-docker/) installed
-- **Either:** Free [Groq API key](https://console.groq.com) (takes 30 seconds)
-- **Or:** [Ollama](https://ollama.ai) installed locally (fully offline, no API key)
+- That's all. Stratum runs its AI model locally with [Ollama](https://ollama.com), fully offline and with no API key. Use the Ollama you already have, or let setup run Ollama in a Docker container for you.
+- Optional: a free [Groq API key](https://console.groq.com) if you prefer a fast cloud model
 
 ### Let's Go!
 
@@ -74,12 +74,14 @@ in OrderProcessor.java line 234.
 git clone https://github.com/YEDASAVG/Stratum.git
 cd Stratum
 
-# 2. Run setup (prompts to choose Groq or local Ollama)
+# 2. Run setup. It asks where the AI model runs:
+#    1) Ollama on this machine  2) Ollama in Docker (bundled)  3) Groq cloud
 ./setup.sh
 
 # Or run non-interactively:
-# LLM_PROVIDER=ollama ./setup.sh          # Local Ollama (no API key)
-# GROQ_API_KEY=gsk_... ./setup.sh         # Groq cloud
+# LLM_PROVIDER=ollama ./setup.sh                        # Ollama on this machine
+# LLM_PROVIDER=ollama OLLAMA_MODE=bundled ./setup.sh    # Ollama in Docker
+# GROQ_API_KEY=gsk_... ./setup.sh                       # Groq cloud
 
 # 3. Open your browser
 # Dashboard: http://localhost:3001
@@ -152,7 +154,7 @@ Set `SLACK_WEBHOOK_URL` to receive alerts in Slack.
 │         │                │                │                         │
 │         ▼                ▼                ▼                         │
 │  ┌─────────────┐  ┌─────────────┐  ┌─────────────┐                 │
-│  │  ClickHouse │  │    Groq     │  │  Dashboard  │                 │
+│  │  ClickHouse │  │ Ollama/Groq │  │  Dashboard  │                 │
 │  │  (Storage)  │  │   (LLM)     │  │  (Next.js)  │                 │
 │  └─────────────┘  └─────────────┘  └─────────────┘                 │
 │                                                                     │
@@ -217,6 +219,10 @@ docker compose logs -f
 
 # Start with demo data (simulated logs)
 docker compose --profile demo up -d
+
+# With the bundled Ollama container, name both profiles
+# (--profile replaces COMPOSE_PROFILES from .env)
+docker compose --profile ollama --profile demo up -d
 ```
 
 ### Development Mode
@@ -448,9 +454,83 @@ No host setting is needed. Open `http://your-server:3001` from any machine and t
 - Chat waits up to 120 seconds for an answer. Raise `API_PROXY_TIMEOUT_MS` (in milliseconds, maximum 300000) if a slow local model needs longer.
 - Advanced: to make the browser call a separate API directly, build the dashboard with `NEXT_PUBLIC_API_URL` set (for example `docker build --build-arg NEXT_PUBLIC_API_URL=https://api.example.com/api ./dashboard`). It is fixed at build time. This mode cannot work with `LOGAI_API_KEY` set, because the browser has no key.
 
-### Option 1: Cloud LLM (Groq - Free Tier)
+### Option 1: Local AI with Ollama (Default - No Internet)
+
+Out of the box Stratum uses Ollama with `llama3.2:3b`. Nothing leaves your
+machine and no API key is needed. There are two ways to run Ollama.
+
+**A. Ollama already installed on this machine**
 
 ```bash
+LLM_PROVIDER=ollama
+OLLAMA_URL=http://host.docker.internal:11434  # Use this for Docker
+OLLAMA_MODEL=llama3.2:3b  # or any model you have pulled
+```
+
+```bash
+ollama pull llama3.2:3b
+ollama serve
+```
+
+> **Note:** Use `host.docker.internal` when running in Docker. Use `localhost` only for local development outside Docker. On Linux, Ollama listens on `127.0.0.1` by default, so start it listening on `0.0.0.0` (`OLLAMA_HOST=0.0.0.0 ollama serve`, or set `OLLAMA_HOST=0.0.0.0` in its systemd service) for Docker containers to reach it.
+
+**B. Bundled Ollama container (nothing to install)**
+
+`./setup.sh` option 2 does all of this for you, including the model download.
+By hand, put these in `.env`:
+
+```bash
+LLM_PROVIDER=ollama
+COMPOSE_PROFILES=ollama          # Compose reads this from .env and starts the ollama service
+OLLAMA_URL=http://ollama:11434   # The container's address on the Compose network
+OLLAMA_MODEL=llama3.2:3b
+```
+
+Then start the stack and download the model once (it is kept in the
+`ollama_data` volume):
+
+```bash
+docker compose up -d
+docker compose exec ollama ollama pull llama3.2:3b
+```
+
+The container runs on CPU. To use an NVIDIA GPU, install the
+[NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html)
+and add the GPU override:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.gpu.yml --profile ollama up -d
+
+# Or make it permanent by adding this line to .env:
+# COMPOSE_FILE=docker-compose.yml:docker-compose.gpu.yml
+```
+
+**Picking a model**
+
+| Model | Download | RAM needed (roughly) | Notes |
+|---|---|---|---|
+| `llama3.2:3b` | ~2 GB | ~4 GB | default, quick even on CPU |
+| `llama3.1:8b` | ~5 GB | ~8 GB | better answers |
+| `qwen2.5:14b` | ~9 GB | ~16 GB | better still, slow without a GPU |
+
+Bigger models give better answers but take longer, especially on CPU. With a
+GPU, the model needs to fit in GPU memory instead. Stratum asks Ollama for an
+8192-token context so a full chat prompt fits; lower `OLLAMA_NUM_CTX` to save
+memory.
+
+**Checking it works:** when the API starts it checks Ollama once and logs a
+clear hint if Ollama is unreachable or the model is missing
+(`docker compose logs api`). Chat then answers with HTTP 503 and the same hint,
+for example `Run: ollama pull llama3.2:3b`, instead of failing silently.
+
+### Option 2: Cloud LLM (Groq - Optional, Free Tier)
+
+Groq answers faster than a local model on most machines. The trade-off: your
+question and the matching log snippets are sent to Groq.
+
+```bash
+LLM_PROVIDER=groq
+
 # Get free key at https://console.groq.com
 GROQ_API_KEY=gsk_your_key_here
 
@@ -475,23 +555,6 @@ Verified on a free account, with latency for a short log-analysis prompt:
 | `qwen/qwen3.8-27b` | ~170ms | fastest, most concise answers |
 | `openai/gpt-oss-120b` | ~920ms | more detail |
 | `groq/compound-mini` | ~1800ms | verbose |
-
-### Option 2: Local-Only (Ollama - No Internet)
-
-```bash
-# No API key needed - fully offline
-LLM_PROVIDER=ollama
-OLLAMA_URL=http://host.docker.internal:11434  # Use this for Docker
-OLLAMA_MODEL=llama3.2  # or any model you have pulled
-```
-
-> **Note:** Use `host.docker.internal` when running in Docker. Use `localhost` only for local development outside Docker. On Linux, Ollama listens on `127.0.0.1` by default, so start it listening on `0.0.0.0` (`OLLAMA_HOST=0.0.0.0 ollama serve`, or set `OLLAMA_HOST=0.0.0.0` in its systemd service) for Docker containers to reach it.
-
-Make sure Ollama is running locally with a model:
-```bash
-ollama pull llama3.2
-ollama serve
-```
 
 ### Option 3: Smarter Query Understanding (TypeSafe Jev - Optional)
 
@@ -563,9 +626,9 @@ RUST_LOG=info cargo run -p logai-anomaly --bin anomaly-runner
 
 ### "Do I need to pay for anything?"
 
-**Nope!** 
-- **Option 1:** Groq API has a generous free tier (enough for personal use)
-- **Option 2:** Use Ollama for 100% free, fully local AI (no API key needed)
+**Nope!**
+- **Default:** Ollama runs the AI model on your own machine, 100% free and offline (no API key needed)
+- **Optional:** Groq API has a generous free tier (enough for personal use)
 - All infrastructure runs locally in Docker
 
 ### "How many logs can it handle?"
@@ -576,12 +639,13 @@ RUST_LOG=info cargo run -p logai-anomaly --bin anomaly-runner
 
 ### "Can I use my own LLM?"
 
-Yes! Set `LLM_PROVIDER=ollama` in your `.env` and point `OLLAMA_URL` to your local Ollama instance. No Groq API key required.
+Yes, that is the default. Set `OLLAMA_MODEL` to any model you have pulled in Ollama and point `OLLAMA_URL` at your Ollama instance (or use the bundled container). No Groq API key required.
 
 ### "Is my data sent anywhere?"
 
-Only the AI query + relevant log snippets go to Groq for analysis. 
-Your raw logs stay 100% local in Docker volumes.
+Not with the default setup: Ollama runs on your machine, so nothing leaves it.
+If you switch to Groq, your question and the relevant log snippets go to Groq
+for analysis. Your raw logs always stay local in Docker volumes.
 
 ### "It's not working!"
 
@@ -589,8 +653,12 @@ Your raw logs stay 100% local in Docker volumes.
 # Check if all services are running
 docker compose ps
 
-# Check logs for errors
+# Check logs for errors (the API says here if Ollama is unreachable or the model is missing)
 docker compose logs api
+
+# Chat says the model is not installed? Pull it:
+ollama pull llama3.2:3b                               # Ollama on this machine
+docker compose exec ollama ollama pull llama3.2:3b    # bundled container
 
 # Common fixes:
 docker compose down

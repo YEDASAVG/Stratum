@@ -1,0 +1,21 @@
+# NVIDIA GPU for the bundled Ollama container (optional).
+#
+# Needs an NVIDIA driver and the NVIDIA Container Toolkit on the host:
+#   https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html
+#
+# Use it together with the main file and the "ollama" profile:
+#   docker compose -f docker-compose.yml -f docker-compose.gpu.yml --profile ollama up -d
+# Or make it permanent by adding this line to .env:
+#   COMPOSE_FILE=docker-compose.yml:docker-compose.gpu.yml
+#
+# Check that Ollama sees the GPU: docker compose exec ollama nvidia-smi
+
+services:
+  ollama:
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]

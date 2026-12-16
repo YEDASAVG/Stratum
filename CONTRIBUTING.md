@@ -11,7 +11,7 @@ cargo build --workspace
 cargo test --workspace
 ```
 
-To run the full stack locally, use `./setup.sh` (Docker Compose). See the README for Groq or Ollama setup.
+To run the full stack locally, use `./setup.sh` (Docker Compose). See the README for Ollama (the default) or Groq setup.
 
 ## Before you open a pull request
 

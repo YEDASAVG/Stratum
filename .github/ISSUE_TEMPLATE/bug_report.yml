@@ -34,8 +34,8 @@ body:
     attributes:
       label: LLM provider
       options:
-        - Groq
         - Ollama
+        - Groq
         - Not relevant
   - type: textarea
     id: logs
