@@ -4,8 +4,8 @@ use std::path::Path;
 use std::sync::Once;
 use std::time::Duration;
 
-use logai_store::{StoreError, StoreResult};
-use rusqlite::{Connection, OpenFlags};
+use logai_store::{BoxError, StoreError, StoreResult};
+use rusqlite::{Connection, MAIN_DB, OpenFlags};
 
 use crate::error::{backend, map_err};
 
@@ -14,6 +14,10 @@ pub const SCHEMA_VERSION: i64 = 1;
 
 /// Wait this long for a lock before SQLite gives up with `SQLITE_BUSY`.
 const BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
+
+/// After a checkpoint resets the WAL, SQLite truncates the file to this
+/// size, so a burst of writes does not leave a huge WAL behind.
+const JOURNAL_SIZE_LIMIT: i64 = 64 * 1024 * 1024;
 
 /// Migration `n` (1-based) is `MIGRATIONS[n - 1]`. Each runs in one
 /// transaction together with the `user_version` bump. Never edit a shipped
@@ -84,6 +88,7 @@ pub(crate) fn register_vec_extension() {
 /// writer pragmas. Migrations run separately in `migrate`.
 pub(crate) fn open_writer(path: &Path, cache_mb: u32) -> StoreResult<Connection> {
     register_vec_extension();
+    create_private(path)?;
     let conn = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_WRITE
@@ -91,23 +96,37 @@ pub(crate) fn open_writer(path: &Path, cache_mb: u32) -> StoreResult<Connection>
             | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
     .map_err(map_err)?;
+    // SQLite quietly falls back to read-only when it cannot write the file
+    // (mode 0444, a different uid after an image update). Every write would
+    // then fail, so refuse to start instead. Not the caller's fault, and it
+    // may be fixed by the operator: Unavailable.
+    if conn.is_readonly(MAIN_DB).map_err(map_err)? {
+        return Err(StoreError::Unavailable(BoxError::from(format!(
+            "{} is not writable by this process (check its owner and mode)",
+            path.display()
+        ))));
+    }
     conn.busy_timeout(BUSY_TIMEOUT).map_err(map_err)?;
 
-    // auto_vacuum only takes effect before the first table exists, so set it
-    // while the file is still empty. On an existing file this is a no-op.
-    if user_version(&conn)? == 0 && table_count(&conn)? == 0 {
-        conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")
+    retry_busy(|| {
+        // auto_vacuum only takes effect before the first table exists, so
+        // set it while the file is still empty. On an existing file this is
+        // a no-op.
+        if user_version(&conn)? == 0 && table_count(&conn)? == 0 {
+            conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")
+                .map_err(map_err)?;
+        }
+        let mode: String = conn
+            .pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get(0))
             .map_err(map_err)?;
-    }
-    let mode: String = conn
-        .pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get(0))
-        .map_err(map_err)?;
-    if !mode.eq_ignore_ascii_case("wal") {
-        return Err(backend(format!(
-            "could not switch {} to WAL (journal_mode is {mode})",
-            path.display()
-        )));
-    }
+        if !mode.eq_ignore_ascii_case("wal") {
+            return Err(backend(format!(
+                "could not switch {} to WAL (journal_mode is {mode})",
+                path.display()
+            )));
+        }
+        Ok(())
+    })?;
     conn.execute_batch(
         "PRAGMA synchronous = NORMAL;
          PRAGMA temp_store = MEMORY;
@@ -116,7 +135,53 @@ pub(crate) fn open_writer(path: &Path, cache_mb: u32) -> StoreResult<Connection>
     .map_err(map_err)?;
     conn.pragma_update(None, "cache_size", -(i64::from(cache_mb) * 1000))
         .map_err(map_err)?;
+    conn.pragma_update(None, "journal_size_limit", JOURNAL_SIZE_LIMIT)
+        .map_err(map_err)?;
     Ok(conn)
+}
+
+/// Retries `f` while SQLite answers `SQLITE_BUSY`, for up to the busy
+/// timeout. Needed while a new file is still in rollback-journal mode: there
+/// SQLite returns `BUSY` at once (without calling the busy handler) to the
+/// second of two connections that both want to write, for example when two
+/// processes open a new file at the same time.
+pub(crate) fn retry_busy<T>(mut f: impl FnMut() -> StoreResult<T>) -> StoreResult<T> {
+    let deadline = std::time::Instant::now() + BUSY_TIMEOUT;
+    loop {
+        match f() {
+            Err(StoreError::Unavailable(e))
+                if is_busy(e.as_ref()) && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            other => return other,
+        }
+    }
+}
+
+fn is_busy(e: &(dyn std::error::Error + 'static)) -> bool {
+    e.downcast_ref::<rusqlite::Error>()
+        .and_then(rusqlite::Error::sqlite_error_code)
+        == Some(rusqlite::ErrorCode::DatabaseBusy)
+}
+
+/// Creates the database file with mode 0600 if it does not exist yet.
+/// SQLite gives `-wal` and `-shm` the mode of the main file, so all three
+/// stay private to the owner. An existing file keeps its mode.
+fn create_private(path: &Path) -> StoreResult<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    match options.open(path) {
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        // Missing directory, no permission, full disk: not the caller's fault.
+        Err(e) => Err(StoreError::Unavailable(Box::new(e))),
+    }
 }
 
 /// Opens one read-only connection for the reader pool.
@@ -146,7 +211,34 @@ fn table_count(conn: &Connection) -> StoreResult<i64> {
 /// Brings the schema up to `SCHEMA_VERSION`. Returns how many migrations ran
 /// (0 when the file is already current). A file written by a newer Stratum
 /// is refused rather than guessed at.
+///
+/// Each migration runs in a `BEGIN IMMEDIATE` transaction that re-reads
+/// `user_version` after taking the write lock, so two processes opening a
+/// new file at the same time cannot both run the same migration.
 pub(crate) fn migrate(conn: &mut Connection) -> StoreResult<usize> {
+    let mut applied = 0;
+    loop {
+        retry_busy(|| conn.execute_batch("BEGIN IMMEDIATE").map_err(map_err))?;
+        match migrate_step(conn) {
+            Ok(Some(())) => {
+                conn.execute_batch("COMMIT").map_err(map_err)?;
+                applied += 1;
+            }
+            Ok(None) => {
+                conn.execute_batch("COMMIT").map_err(map_err)?;
+                return Ok(applied);
+            }
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                return Err(e);
+            }
+        }
+    }
+}
+
+/// Inside the write lock: reads `user_version` and runs the next migration,
+/// if any (`Some`), or reports that the file is current (`None`).
+fn migrate_step(conn: &Connection) -> StoreResult<Option<()>> {
     let current = user_version(conn)?;
     if current > SCHEMA_VERSION {
         return Err(backend(format!(
@@ -159,23 +251,21 @@ pub(crate) fn migrate(conn: &mut Connection) -> StoreResult<usize> {
             "database has an invalid schema version {current}"
         )));
     }
-    let mut applied = 0;
-    for (index, sql) in MIGRATIONS.iter().enumerate().skip(current as usize) {
-        let version = index as i64 + 1;
-        let tx = conn.transaction().map_err(map_err)?;
-        tx.execute_batch(sql).map_err(|e| {
+    if current == SCHEMA_VERSION {
+        return Ok(None);
+    }
+    let version = current + 1;
+    conn.execute_batch(MIGRATIONS[current as usize])
+        .map_err(|e| {
             let msg = format!("migration {version} failed: {e}");
             match map_err(e) {
                 StoreError::Unavailable(src) => StoreError::Unavailable(src),
                 _ => backend(msg),
             }
         })?;
-        tx.pragma_update(None, "user_version", version)
-            .map_err(map_err)?;
-        tx.commit().map_err(map_err)?;
-        applied += 1;
-    }
-    Ok(applied)
+    conn.pragma_update(None, "user_version", version)
+        .map_err(map_err)?;
+    Ok(Some(()))
 }
 
 #[cfg(test)]
@@ -203,6 +293,32 @@ mod tests {
         assert_eq!(vec, "v0.1.9");
         // Second run is a no-op.
         assert_eq!(migrate(&mut conn).unwrap(), 0);
+    }
+
+    /// Two processes (here: two connections on two threads) open the same
+    /// new file at once: the migration runs exactly once.
+    #[test]
+    fn concurrent_first_open_migrates_once() {
+        for _ in 0..10 {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("t.db");
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+            let handles: Vec<_> = (0..2)
+                .map(|_| {
+                    let path = path.clone();
+                    let barrier = barrier.clone();
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        let mut conn = open_writer(&path, 8).unwrap();
+                        migrate(&mut conn).unwrap()
+                    })
+                })
+                .collect();
+            let applied: usize = handles.into_iter().map(|h| h.join().unwrap()).sum();
+            assert_eq!(applied, 1, "exactly one connection migrated");
+            let conn = open_writer(&path, 8).unwrap();
+            assert_eq!(user_version(&conn).unwrap(), SCHEMA_VERSION);
+        }
     }
 
     #[test]

@@ -19,8 +19,10 @@ pub(crate) fn map_err(e: rusqlite::Error) -> StoreError {
 
 /// Result codes caused by the environment rather than by the request:
 /// `SQLITE_BUSY`, `SQLITE_LOCKED`, `SQLITE_FULL`, `SQLITE_IOERR` (the
-/// `StoreError` contract) plus out-of-memory, cannot-open, lock protocol and
-/// interrupt, which are also not the caller's fault.
+/// `StoreError` contract) plus out-of-memory, cannot-open, read-only (file
+/// mode, owner, deleted or moved file), not-a-database, corrupt, lock
+/// protocol and interrupt. None of these is caused by the rows being
+/// written, so the pipeline must wait and retry rather than drop rows.
 fn is_transient(code: ErrorCode) -> bool {
     matches!(
         code,
@@ -30,6 +32,9 @@ fn is_transient(code: ErrorCode) -> bool {
             | ErrorCode::SystemIoFailure
             | ErrorCode::OutOfMemory
             | ErrorCode::CannotOpen
+            | ErrorCode::ReadOnly
+            | ErrorCode::NotADatabase
+            | ErrorCode::DatabaseCorrupt
             | ErrorCode::FileLockingProtocolFailed
             | ErrorCode::OperationInterrupted
     )
@@ -63,6 +68,17 @@ mod tests {
             ffi::SQLITE_LOCKED_SHAREDCACHE,
             ffi::SQLITE_NOMEM,
             ffi::SQLITE_CANTOPEN,
+            ffi::SQLITE_CANTOPEN_ISDIR,
+            ffi::SQLITE_READONLY,
+            ffi::SQLITE_READONLY_DBMOVED,
+            ffi::SQLITE_READONLY_RECOVERY,
+            ffi::SQLITE_READONLY_CANTLOCK,
+            ffi::SQLITE_READONLY_ROLLBACK,
+            ffi::SQLITE_READONLY_CANTINIT,
+            ffi::SQLITE_READONLY_DIRECTORY,
+            ffi::SQLITE_NOTADB,
+            ffi::SQLITE_CORRUPT,
+            ffi::SQLITE_CORRUPT_VTAB,
         ] {
             let err = map_err(failure(code));
             assert!(
@@ -80,7 +96,6 @@ mod tests {
             ffi::SQLITE_MISMATCH,
             ffi::SQLITE_TOOBIG,
             ffi::SQLITE_ERROR,
-            ffi::SQLITE_CORRUPT,
         ] {
             let err = map_err(failure(code));
             assert!(

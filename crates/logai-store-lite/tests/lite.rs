@@ -320,7 +320,10 @@ fn reads_during_sustained_writes_never_busy() {
     let path = dir.path().join("stratum.db");
     runtime().block_on(async {
         let store = open(&path).await;
+        // Every loop runs for 3 s and at least a fixed number of rounds, so
+        // the counts asserted below never depend on how busy the machine is.
         let stop_at = Instant::now() + Duration::from_secs(3);
+        let maintenance_runs = Arc::new(AtomicU64::new(0));
         let reads = Arc::new(AtomicU64::new(0));
         let writes = Arc::new(AtomicU64::new(0));
         let mut tasks = Vec::new();
@@ -330,7 +333,7 @@ fn reads_during_sustained_writes_never_busy() {
             let writes = writes.clone();
             tasks.push(tokio::spawn(async move {
                 let mut n = 0u64;
-                while Instant::now() < stop_at {
+                while n < 10 || Instant::now() < stop_at {
                     let now = Utc::now();
                     let batch: Vec<LogEntry> = (0..500)
                         .map(|i| {
@@ -356,7 +359,9 @@ fn reads_during_sustained_writes_never_busy() {
             let store = store.clone();
             tasks.push(tokio::spawn(async move {
                 let mut id = 1u64;
-                while Instant::now() < stop_at {
+                let mut rounds = 0u32;
+                while rounds < 10 || Instant::now() < stop_at {
+                    rounds += 1;
                     let points: Vec<VectorPoint> = (0..50)
                         .map(|_| {
                             id += 1;
@@ -377,12 +382,13 @@ fn reads_during_sustained_writes_never_busy() {
             }));
         }
         {
-            // Deletes, vacuum steps and wal_checkpoint(TRUNCATE) while the
-            // readers run: the moments most likely to make a reader busy.
+            // Deletes, vacuum steps and checkpoints while the readers run:
+            // the moments most likely to make a reader busy.
             let store = store.clone();
+            let maintenance_runs = maintenance_runs.clone();
             tasks.push(tokio::spawn(async move {
-                let mut runs = 0u32;
-                while Instant::now() < stop_at {
+                let mut runs = 0u64;
+                while runs < 3 || Instant::now() < stop_at {
                     tokio::time::sleep(Duration::from_millis(200)).await;
                     LogStore::delete_older_than(
                         &*store,
@@ -399,14 +405,16 @@ fn reads_during_sustained_writes_never_busy() {
                         .expect("maintenance");
                     runs += 1;
                 }
-                assert!(runs > 3, "maintenance ran {runs} times");
+                maintenance_runs.store(runs, Ordering::Relaxed);
             }));
         }
         for r in 0..8u64 {
             let store = store.clone();
             let reads = reads.clone();
             tasks.push(tokio::spawn(async move {
-                while Instant::now() < stop_at {
+                let mut rounds = 0u32;
+                while rounds < 30 || Instant::now() < stop_at {
+                    rounds += 1;
                     let result: Result<(), StoreError> = async {
                         match r % 4 {
                             0 => {
@@ -469,8 +477,16 @@ fn reads_during_sustained_writes_never_busy() {
             reads.load(Ordering::Relaxed),
             writes.load(Ordering::Relaxed),
         );
-        eprintln!("concurrency: {reads} read rounds during {writes} write batches");
-        assert!(reads > 100 && writes > 10, "reads {reads}, writes {writes}");
+        let runs = maintenance_runs.load(Ordering::Relaxed);
+        eprintln!(
+            "concurrency: {reads} read rounds during {writes} write batches \
+             and {runs} maintenance runs"
+        );
+        // Guaranteed by the loop minimums; the real check is that no call
+        // above returned an error.
+        assert!(reads >= 8 * 30, "reads {reads}");
+        assert!(writes >= 2 * 10, "writes {writes}");
+        assert!(runs >= 3, "maintenance runs {runs}");
         store.close().await.unwrap();
     });
 }
@@ -518,13 +534,16 @@ fn maintenance_retention_shrinks_file() {
         };
         let report = store.maintenance(&keep_all).await.unwrap();
         assert_eq!(report.logs_deleted, 0);
-        let before = store.db_bytes();
+        // The main file: the hourly checkpoint is PASSIVE, so the WAL file
+        // keeps its size until SQLite reuses it (capped by journal_size_limit).
+        let main_file = |p: &Path| std::fs::metadata(p).unwrap().len();
+        let before = main_file(&path);
 
         let report = store
             .maintenance(&MaintenancePolicy::default())
             .await
             .unwrap();
-        let after = store.db_bytes();
+        let after = main_file(&path);
         eprintln!("retention: {report:?}, {before} -> {after} bytes");
         assert_eq!(report.logs_deleted, 100_000, "half of 200k rows");
         assert!(report.pages_freed > 0, "vacuum freed pages");
@@ -924,6 +943,157 @@ fn text_search_unicode_edge_cases_never_error() {
             rows.len(),
             1,
             "diacritics are folded like the tokenizer does"
+        );
+        store.close().await.unwrap();
+    });
+}
+
+/// A database file this process cannot write is refused at open with
+/// `Unavailable` (SQLite would otherwise open it read-only and fail every
+/// write as `Backend`, which the pipeline turns into dropped rows).
+#[cfg(unix)]
+#[test]
+fn read_only_file_is_refused_as_unavailable() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = temp_dir("readonly-");
+    let path = dir.path().join("stratum.db");
+    let rt = runtime();
+    rt.block_on(async { open(&path).await.close().await.unwrap() });
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+    // Root ignores file modes; the check below needs a normal user.
+    if std::fs::OpenOptions::new().write(true).open(&path).is_ok() {
+        eprintln!("skipped: running as a user that can write a 0444 file");
+        return;
+    }
+    let err = rt
+        .block_on(SqliteStore::open(SqliteConfig::new(&path)))
+        .expect_err("a read-only file must be refused");
+    assert!(matches!(err, StoreError::Unavailable(_)), "{err:?}");
+    assert!(err.is_retryable());
+    assert!(err.to_string().contains("not writable"), "{err}");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+/// A missing directory is the environment's fault: `Unavailable`.
+#[test]
+fn missing_directory_is_unavailable() {
+    let dir = temp_dir("nodir-");
+    let path = dir.path().join("no").join("such").join("stratum.db");
+    let err = runtime()
+        .block_on(SqliteStore::open(SqliteConfig::new(&path)))
+        .expect_err("missing directory");
+    assert!(matches!(err, StoreError::Unavailable(_)), "{err:?}");
+}
+
+/// `stratum.db`, `-wal` and `-shm` are private to the owner (0600).
+#[cfg(unix)]
+#[test]
+fn database_files_are_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = temp_dir("modes-");
+    let path = dir.path().join("stratum.db");
+    runtime().block_on(async {
+        let store = open(&path).await;
+        store.insert_batch(&crash_batch(0, 10)).await.unwrap();
+        for suffix in ["", "-wal", "-shm"] {
+            let file = PathBuf::from(format!("{}{suffix}", path.display()));
+            let mode = std::fs::metadata(&file)
+                .unwrap_or_else(|e| panic!("{}: {e}", file.display()))
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "mode of {}", file.display());
+        }
+        store.close().await.unwrap();
+    });
+}
+
+/// NaN, infinite and all-zero vectors have no cosine distance; they are
+/// refused before they can break later searches.
+#[test]
+fn degenerate_vectors_are_invalid_input() {
+    let dir = temp_dir("degenerate-");
+    let path = dir.path().join("stratum.db");
+    runtime().block_on(async {
+        let store = open(&path).await;
+        let now = Utc::now();
+        let mut bad = Vec::new();
+        for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut p = vpoint(1, now, "bad");
+            p.vector[7] = value;
+            bad.push(p);
+        }
+        let mut zero = vpoint(1, now, "zero");
+        zero.vector = vec![0.0; EMBEDDING_DIM];
+        bad.push(zero);
+        let mut huge = vpoint(1, now, "overflowing norm");
+        huge.vector = vec![f32::MAX; EMBEDDING_DIM];
+        bad.push(huge);
+        for p in bad {
+            let what = p.payload.message.clone();
+            let err = store
+                .upsert(vec![vpoint(2, now, "good"), p.clone()])
+                .await
+                .expect_err("degenerate vector must be refused");
+            assert!(
+                matches!(err, StoreError::InvalidInput(_)),
+                "{what}: {err:?}"
+            );
+            let err = store
+                .search(&p.vector, &VectorFilter::default(), 5)
+                .await
+                .expect_err("degenerate query vector must be refused");
+            assert!(
+                matches!(err, StoreError::InvalidInput(_)),
+                "{what}: {err:?}"
+            );
+        }
+        assert_eq!(
+            VectorStore::count(&*store).await.unwrap(),
+            0,
+            "nothing stored"
+        );
+        // A tiny but non-zero vector is fine.
+        let mut tiny = vpoint(3, now, "tiny");
+        tiny.vector = vec![1e-20; EMBEDDING_DIM];
+        store.upsert(vec![tiny.clone()]).await.unwrap();
+        let hits = store
+            .search(&tiny.vector, &VectorFilter::default(), 1)
+            .await
+            .unwrap();
+        assert_eq!(hits[0].id, 3);
+        store.close().await.unwrap();
+    });
+}
+
+/// The hourly checkpoint is PASSIVE: a reader holding an old snapshot does
+/// not make maintenance (and with it the single writer) wait for the 5 s
+/// busy timeout, as `wal_checkpoint(TRUNCATE)` would.
+#[test]
+fn maintenance_does_not_wait_for_readers() {
+    let dir = temp_dir("passive-");
+    let path = dir.path().join("stratum.db");
+    runtime().block_on(async {
+        let store = open(&path).await;
+        store.insert_batch(&crash_batch(0, 100)).await.unwrap();
+        // A reader inside a read transaction, pinned to the current snapshot.
+        let reader = raw_conn(&path);
+        reader.execute_batch("BEGIN").unwrap();
+        let _: i64 = reader
+            .query_row("SELECT count(*) FROM logs", [], |r| r.get(0))
+            .unwrap();
+        store.insert_batch(&crash_batch(1, 100)).await.unwrap();
+
+        let started = Instant::now();
+        store
+            .maintenance(&MaintenancePolicy::default())
+            .await
+            .unwrap();
+        let took = started.elapsed();
+        reader.execute_batch("COMMIT").unwrap();
+        assert!(
+            took < Duration::from_secs(3),
+            "maintenance waited {took:?} for a reader"
         );
         store.close().await.unwrap();
     });

@@ -6,6 +6,17 @@
 //! of read-only connections. The file is in WAL mode, so reads never wait
 //! for writes.
 //!
+//! Durability: the file runs with `synchronous = NORMAL` in WAL mode. A
+//! process crash (panic, `kill -9`, OOM kill) loses nothing that was
+//! acknowledged. A power loss or kernel crash can lose the last few
+//! acknowledged batches (those not yet synced by a checkpoint), but never
+//! corrupts the file or leaves a batch half stored. This trade is what makes
+//! about 200k rows/s on one writer possible.
+//!
+//! Files: `stratum.db` is created with mode 0600 and SQLite gives its `-wal`
+//! and `-shm` files the same mode. A file the process cannot write is refused
+//! at `open` (`Unavailable`) rather than opened read-only.
+//!
 //! ```no_run
 //! # async fn demo() -> logai_store::StoreResult<()> {
 //! use std::sync::Arc;
@@ -256,6 +267,8 @@ impl SqliteStore {
                 break;
             }
         }
+        // PASSIVE: never waits for readers, so ingest is not held up; with
+        // journal_size_limit the WAL shrinks once a checkpoint resets it.
         self.call(Command::Checkpoint).await?;
         Ok(report)
     }
@@ -401,15 +414,30 @@ pub(crate) fn point_id_from_sql(id: i64) -> u64 {
     id as u64
 }
 
-fn check_dim(vector: &[f32]) -> StoreResult<()> {
-    if vector.len() == EMBEDDING_DIM {
-        Ok(())
-    } else {
-        Err(StoreError::InvalidInput(format!(
+/// Length, finiteness and a non-zero norm. A NaN, infinite or all-zero
+/// vector has no cosine distance (vec0 returns NULL), so storing one would
+/// break every later search that reaches it.
+fn check_vector(vector: &[f32]) -> StoreResult<()> {
+    if vector.len() != EMBEDDING_DIM {
+        return Err(StoreError::InvalidInput(format!(
             "vector has {} values, expected {EMBEDDING_DIM}",
             vector.len()
-        )))
+        )));
     }
+    if !vector.iter().all(|x| x.is_finite()) {
+        return Err(StoreError::InvalidInput(
+            "vector has a NaN or infinite value".into(),
+        ));
+    }
+    // In f32, as sqlite-vec computes it: a squared length that overflows to
+    // infinity or underflows to zero gives no distance either.
+    let norm: f32 = vector.iter().map(|x| x * x).sum();
+    if !norm.is_finite() || norm == 0.0 {
+        return Err(StoreError::InvalidInput(
+            "vector has zero (or overflowing) length".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn new_log(e: &LogEntry, store_raw: bool) -> NewLog {
@@ -529,7 +557,7 @@ impl VectorStore for SqliteStore {
     async fn upsert(&self, points: Vec<VectorPoint>) -> StoreResult<()> {
         // Check everything first so a bad point stores nothing.
         for p in &points {
-            check_dim(&p.vector)?;
+            check_vector(&p.vector)?;
         }
         if points.is_empty() {
             return self.ensure_ready_inner();
@@ -602,7 +630,7 @@ impl VectorStore for SqliteStore {
         filter: &VectorFilter,
         limit: usize,
     ) -> StoreResult<Vec<VectorHit>> {
-        check_dim(vector)?;
+        check_vector(vector)?;
         if limit == 0 {
             self.ensure_ready_inner()?;
             return Ok(Vec::new());

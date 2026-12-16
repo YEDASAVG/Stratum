@@ -107,6 +107,8 @@ pub(crate) enum Command {
         pages: u32,
         reply: Reply<VacuumStep>,
     },
+    /// `wal_checkpoint(PASSIVE)`: copies what it can without waiting for
+    /// readers, so it never blocks the writer.
     Checkpoint(Reply<()>),
     /// Checkpoint, optimize, then stop the thread.
     Close(Reply<()>),
@@ -157,10 +159,10 @@ impl Writer {
                 Command::IncrementalVacuum { pages, reply } => {
                     respond(reply, || self.incremental_vacuum(pages))
                 }
-                Command::Checkpoint(reply) => respond(reply, || self.checkpoint()),
+                Command::Checkpoint(reply) => respond(reply, || self.checkpoint("PASSIVE")),
                 Command::Close(reply) => {
                     respond(reply, || {
-                        self.checkpoint()?;
+                        self.checkpoint("TRUNCATE")?;
                         self.conn.execute_batch("PRAGMA optimize;").map_err(map_err)
                     });
                     // Commands queued behind Close are dropped with the
@@ -505,12 +507,15 @@ impl Writer {
         })
     }
 
-    fn checkpoint(&mut self) -> StoreResult<()> {
+    /// `mode` is `PASSIVE` (hourly maintenance: never waits for readers, so
+    /// ingest is not held up) or `TRUNCATE` (close: waits up to the busy
+    /// timeout, then empties the WAL file).
+    fn checkpoint(&mut self, mode: &'static str) -> StoreResult<()> {
         // A busy result (readers still on old snapshots) is not an error:
         // the next checkpoint finishes the job.
         let _: (i64, i64, i64) = self
             .conn
-            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+            .query_row(&format!("PRAGMA wal_checkpoint({mode})"), [], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?))
             })
             .map_err(map_err)?;

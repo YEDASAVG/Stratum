@@ -738,11 +738,13 @@ CREATE VIRTUAL TABLE vec_logs USING vec0(
 - Keyword search: each whitespace word is split into its runs of letters and digits (as the `unicode61` tokenizer splits messages, and as `MemoryStore` matches); every run becomes a quoted FTS5 prefix term (`"run"*`), all joined with `AND`, and the rows are selected with `rowid IN (SELECT rowid FROM logs_fts WHERE logs_fts MATCH ?)` plus the other filters. A word with no letters or digits returns no rows without running SQL. User text is never spliced in unquoted. (Quoting a whole word such as `"foo-bar"*` would make it a phrase, which is narrower than the contract.)
 - Bundled SQLite has no `sqrt` (Appendix A.3). `bucket_stats` selects `count(*)` and the error count per bucket (`GROUP BY` floor of `ts / (bucket_secs*1000)`, also correct before 1970) and computes the metric, mean and population stddev in Rust in two passes. The one-pass `avg(val*val) - avg(val)^2` was dropped: with nearly equal buckets its rounding error, after `sqrt`, is close to the 1e-6 the conformance suite allows.
 - Score: `vec0` returns cosine distance; the store returns `1.0 - distance` as `score`.
-- Future migrations: numbered functions run inside a transaction, keyed on `user_version`. Changing the `sqlite-vec` version requires a migration test that opens a database written by the old version.
+- Future migrations: numbered functions run inside a transaction, keyed on `user_version`. Each runs under `BEGIN IMMEDIATE` and re-reads `user_version` after taking the write lock, so two processes opening a new file at once cannot both migrate. Changing the `sqlite-vec` version requires a migration test that opens a database written by the old version.
 
 ### 4.4 Pragmas and connections
 
-- Writer connection: `synchronous = NORMAL`, `temp_store = MEMORY`, `cache_size = -32000`, `busy_timeout = 5000`, `foreign_keys = OFF` (integrity is kept by the writer).
+- Writer connection: `synchronous = NORMAL`, `temp_store = MEMORY`, `cache_size = -32000`, `busy_timeout = 5000`, `foreign_keys = OFF` (integrity is kept by the writer), `journal_size_limit = 64 MB` (the WAL shrinks back after a burst).
+- Durability: with `synchronous = NORMAL` in WAL mode an application crash (panic, `kill -9`, OOM kill) loses nothing acknowledged; a power loss or kernel crash can lose the last few acknowledged batches, never corrupting the file or leaving a batch half stored.
+- Files: `stratum.db` is created with mode 0600 before SQLite opens it; SQLite gives `-wal` and `-shm` the same mode. A file the process cannot write (mode 0444, another owner after an image update) is refused at `open` with `Unavailable`, because SQLite would otherwise open it read-only and every write would fail. `SQLITE_READONLY`, `SQLITE_CANTOPEN`, `SQLITE_NOTADB` and `SQLITE_CORRUPT` (all extended codes) map to `Unavailable` too, so the pipeline never drops rows because of the file.
 - Readers: `read_connections` connections opened with `SQLITE_OPEN_READ_ONLY`, `busy_timeout = 5000`, held in a small hand-written pool (`Mutex<Vec<Connection>>` plus a `tokio::sync::Semaphore`). No `r2d2_sqlite`, so the rusqlite version is not tied to another crate.
 - All SQLite calls run in `spawn_blocking` (readers) or on the writer thread, never on async worker threads.
 
@@ -761,7 +763,7 @@ CREATE VIRTUAL TABLE vec_logs USING vec0(
 3. If vectors exceed `vector_cap`, delete the oldest (`ORDER BY ts, id LIMIT n`).
 4. Compact vectors: sqlite-vec 0.1.9 appends new vectors to the newest 1,024-slot chunk (1.5 MB of floats) and frees a chunk only when it is completely empty. A vector that keeps being touched outlives its neighbours and would pin a mostly empty chunk. Vectors in chunks that are under a quarter full (not the newest) are re-inserted, so those chunks empty out and are freed. This and `count` read the `vec_logs_rowids` / `vec_logs_chunks` shadow tables of the pinned version (a test checks the assumptions); `count` is a b-tree count of `vec_logs_rowids` (1 ms instead of a 70 ms `vec0` scan at 200k).
 5. `PRAGMA incremental_vacuum(4096)` steps, each stepped until it returns no rows, until the free list is empty. The pragma frees pages one step at a time; running it through `execute_batch` frees one page only (Appendix A.3: 37,500 free pages stayed until the statement was stepped to the end, then the file went from 283 MB to 129 MB).
-6. `PRAGMA wal_checkpoint(TRUNCATE)`.
+6. `PRAGMA wal_checkpoint(PASSIVE)`: never waits for readers, so the single writer is not held up (TRUNCATE waited up to the 5 s busy timeout while readers were active, measured about 1.1 s per run). `close` still uses TRUNCATE.
 
 ### 4.7 Embedding dedup
 
@@ -1451,7 +1453,8 @@ Dependencies: `rusqlite = { version = "0.44", default-features = false, features
 
 Acceptance:
 - Both conformance suites pass in plain `cargo test` (temp directories, no services).
-- Crash safety: drop the store without `close()` in the middle of a stream of batches, reopen, `PRAGMA integrity_check` = ok, every batch fully present or absent.
+- Vectors that are NaN, infinite or of zero length (in f32, as sqlite-vec computes) are `InvalidInput`: they have no cosine distance and would break every later search reaching them.
+- Crash safety: drop the store without `close()` in the middle of a stream of batches, reopen, `PRAGMA integrity_check` = ok, every batch fully present or absent. This covers application crashes; on power loss `synchronous = NORMAL` may lose the last few acknowledged batches (section 4.4).
 - Concurrency: reads during sustained writes never return `SQLITE_BUSY`.
 - Maintenance: after deleting half of 200k rows, the file shrinks (vacuum stepped to the end); vector cap evicts the oldest.
 - Migration: opening an existing v1 file is a no-op; `user_version` checked.
