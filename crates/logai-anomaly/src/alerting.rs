@@ -29,6 +29,9 @@ pub struct ActiveAlert {
     pub state: AlertState,
     pub severity: Severity,
     pub message: String,
+    // latest measured value and what was expected (average or threshold)
+    pub current_value: f64,
+    pub expected_value: f64,
     pub firing_at: DateTime<Utc>,
     pub last_notified_at: DateTime<Utc>,
     pub acknowledged_at: Option<DateTime<Utc>>,
@@ -101,6 +104,8 @@ impl AlertEngine {
                 if let Some(existing_mut) = self.active_alerts.get_mut(&key) {
                     existing_mut.message = anomaly.message.clone();
                     existing_mut.severity = anomaly.severity;
+                    existing_mut.current_value = anomaly.current_value;
+                    existing_mut.expected_value = anomaly.expected_value;
                     if should_send {
                         alerts_to_send.push(existing_mut.clone());
                     }
@@ -113,6 +118,8 @@ impl AlertEngine {
                     state: AlertState::Firing,
                     severity: anomaly.severity,
                     message: anomaly.message.clone(),
+                    current_value: anomaly.current_value,
+                    expected_value: anomaly.expected_value,
                     firing_at: now,
                     last_notified_at: now,
                     acknowledged_at: None,

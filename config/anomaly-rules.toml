@@ -6,6 +6,43 @@ check_interval_seconds = 60
 enabled = false
 webhook_url = ""
 
+# Phone and chat notifications. Add any number of [[notifiers]] entries.
+# Every entry also accepts:
+#   name = "phone"              # shown in logs (default: the type)
+#   min_severity = "warning"    # info (default), warning or critical
+#   notify_resolved = true      # also send a message when the alert clears (default false)
+#
+# Environment variables replace all entries of the same type:
+#   STRATUM_NTFY_URL (full topic URL, e.g. https://ntfy.sh/my-topic) + optional STRATUM_NTFY_TOKEN
+#   STRATUM_DISCORD_WEBHOOK_URL
+#   STRATUM_GOTIFY_URL + STRATUM_GOTIFY_TOKEN (both required)
+#   STRATUM_WEBHOOK_URL + optional STRATUM_WEBHOOK_AUTH_HEADER (Authorization header value)
+#   SLACK_WEBHOOK_URL (enables the [slack] section above)
+#
+# [[notifiers]]
+# type = "ntfy"
+# url = "https://ntfy.sh"         # default
+# topic = "my-stratum-alerts"     # anyone who knows the topic can read it: pick a hard-to-guess one
+# token = "tk_..."
+#
+# [[notifiers]]
+# type = "discord"
+# webhook_url = "https://discord.com/api/webhooks/..."
+#
+# [[notifiers]]
+# type = "gotify"
+# url = "https://gotify.example.com"
+# token = "A1b2..."               # application token, sent as the X-Gotify-Key header
+#
+# [[notifiers]]
+# type = "webhook"
+# url = "https://example.com/hooks/stratum"
+# headers = { Authorization = "Bearer ..." }
+#
+# [[notifiers]]
+# type = "slack"
+# webhook_url = "https://hooks.slack.com/services/..."
+
 [[rules]]
 # Rules will go here
 

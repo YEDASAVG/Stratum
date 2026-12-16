@@ -9,6 +9,29 @@ import { fetchStats } from "@/lib/api"
 
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 
+// Display names for the backend ids the API reports in /api/stats.
+// Unknown ids are shown as they come.
+const BACKEND_LABELS: Record<string, string> = {
+  clickhouse: "ClickHouse",
+  qdrant: "Qdrant",
+  sqlite: "SQLite",
+  "sqlite-vec": "sqlite-vec",
+  memory: "In memory",
+}
+
+// Older APIs (before Stratum Lite) do not report backends and are always
+// Full, so the fallback is the Full backend.
+function backendLabel(id: string | undefined, fallback: string): string {
+  if (!id) return fallback
+  return BACKEND_LABELS[id.toLowerCase()] ?? id
+}
+
+function modeLabel(mode: string | undefined): string | null {
+  if (mode === "lite") return "Lite"
+  if (mode === "full") return "Full"
+  return null
+}
+
 export default function OverviewPage() {
   const [stats, setStats] = useState<Stats | null>(null)
   const [loading, setLoading] = useState(true)
@@ -58,7 +81,7 @@ export default function OverviewPage() {
           <CardContent>
             <p>{error}</p>
             <p className="text-sm text-muted-foreground mt-2">
-              Make sure the API server is running on port 3000
+              Make sure the Stratum API is running and reachable
             </p>
           </CardContent>
         </Card>
@@ -70,6 +93,7 @@ export default function OverviewPage() {
     stats && stats.total_logs > 0
       ? ((stats.error_count / stats.total_logs) * 100).toFixed(1)
       : "0"
+  const mode = modeLabel(stats?.mode)
 
   return (
     <section className="container p-6 space-y-6">
@@ -145,15 +169,22 @@ export default function OverviewPage() {
           <div className="grid grid-cols-2 md:grid-cols-4 gap-4 text-sm">
             <div>
               <p className="text-muted-foreground">API Status</p>
-              <p className="font-medium text-green-500">● Online</p>
+              <p className="font-medium text-green-500">
+                ● Online
+                {mode ? ` (${mode})` : ""}
+              </p>
             </div>
             <div>
-              <p className="text-muted-foreground">Vector DB</p>
-              <p className="font-medium text-green-500">● Connected</p>
+              <p className="text-muted-foreground">Log Storage</p>
+              <p className="font-medium text-green-500">
+                ● {backendLabel(stats?.log_backend, "ClickHouse")}
+              </p>
             </div>
             <div>
-              <p className="text-muted-foreground">ClickHouse</p>
-              <p className="font-medium text-green-500">● Connected</p>
+              <p className="text-muted-foreground">Vector Storage</p>
+              <p className="font-medium text-green-500">
+                ● {backendLabel(stats?.vector_backend, "Qdrant")}
+              </p>
             </div>
             <div>
               <p className="text-muted-foreground">LLM Provider</p>
