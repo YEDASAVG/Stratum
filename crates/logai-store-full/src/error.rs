@@ -108,6 +108,8 @@ const CLICKHOUSE_RETRYABLE_CODES: &[u32] = &[
     497, // ACCESS_DENIED
     81,  // UNKNOWN_DATABASE
     60,  // UNKNOWN_TABLE
+    164, // READONLY (the user may only read)
+    201, // QUOTA_EXCEEDED (resets when the quota interval ends)
 ];
 
 /// The numeric code of a ClickHouse exception message, if it has one.
@@ -231,6 +233,8 @@ mod tests {
             "Code: 516. DB::Exception: default: Authentication failed",
             "Code: 81. DB::Exception: Database logai does not exist",
             "Code: 60. DB::Exception: Table logai.logs does not exist",
+            "Code: 164. DB::Exception: default: Cannot execute query in readonly mode",
+            "Code: 201. DB::Exception: Quota for user `default` for 3600s has been exceeded",
         ] {
             assert!(bad(retryable).is_retryable(), "{retryable}");
         }

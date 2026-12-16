@@ -2424,6 +2424,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "logai-pipeline"
+version = "0.2.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "logai-core",
+ "logai-embed",
+ "logai-store",
+ "logai-store-lite",
+ "tempfile",
+ "thiserror 2.0.18",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "logai-rag"
 version = "0.2.0"
 dependencies = [
@@ -2500,12 +2518,13 @@ name = "logai-worker"
 version = "0.2.0"
 dependencies = [
  "async-nats",
- "clickhouse",
- "fastembed",
+ "chrono",
  "futures",
  "logai-core",
- "qdrant-client",
- "serde",
+ "logai-embed",
+ "logai-pipeline",
+ "logai-store",
+ "logai-store-full",
  "serde_json",
  "tokio",
  "tracing",

@@ -1,0 +1,26 @@
+[package]
+name = "logai-pipeline"
+version = "0.2.0"
+edition = "2024"
+description = "Stratum ingest pipeline: bounded in-process queue (ChannelSink) and IngestWorker, shared by Lite and the Full worker"
+
+[dependencies]
+logai-core = { path = "../logai-core" }
+logai-store = { path = "../logai-store" }
+logai-embed = { path = "../logai-embed" }
+async-trait = "0.1"
+chrono = "0.4"
+thiserror = "2"
+tokio = { version = "1", features = ["rt", "sync", "time", "macros", "signal"] }
+tokio-util = "0.7"
+tracing = "0.1"
+uuid = "1"
+
+[dev-dependencies]
+# MemoryStore and Embedder::fake() for the unit tests.
+logai-store = { path = "../logai-store", features = ["test-util"] }
+logai-embed = { path = "../logai-embed", features = ["test-util"] }
+# One end-to-end test runs on the real Lite store.
+logai-store-lite = { path = "../logai-store-lite" }
+tempfile = "3"
+tokio = { version = "1", features = ["full"] }

@@ -156,6 +156,10 @@ services:
       api:
         condition: service_healthy
     restart: unless-stopped
+    # Shutdown drains NATS (2 s), stores the queued logs (up to 10 s) and
+    # finishes embedding (up to 5 s): about 18 s worst case, more than
+    # Docker's default 10 s before SIGKILL.
+    stop_grace_period: 30s
 
   # Anomaly Detection & Alerting Runner
   anomaly:

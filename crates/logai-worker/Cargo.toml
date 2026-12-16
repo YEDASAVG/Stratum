@@ -2,33 +2,25 @@
 name = "logai-worker"
 version = "0.2.0"
 edition = "2024"
+description = "Stratum Full ingest worker: NATS logs.ingest -> IngestWorker -> ClickHouse + Qdrant"
 
 [dependencies]
-# Core types
 logai-core = { path = "../logai-core" }
+logai-store = { path = "../logai-store" }
+logai-store-full = { path = "../logai-store-full" }
+logai-embed = { path = "../logai-embed" }
+logai-pipeline = { path = "../logai-pipeline" }
 
-#async runtime
-tokio = { version = "1.0", features = ["full"] }
-
-#NATS client
+# NATS client (subject logs.ingest, same payload as v0.2.0)
 async-nats = "0.46"
-
-#clickhouse client
-clickhouse = {version = "0.14", features = ["lz4"]}
-
-#Serialization
-serde = { version = "1.0", features = ["derive"] }
+chrono = "0.4"
+futures = "0.3"
 serde_json = "1.0"
-
-#logging
+tokio = { version = "1.0", features = ["full"] }
 tracing = "0.1"
 tracing-subscriber = "0.3"
 
-#futures for stream processing
-futures = "0.3"
-
-#embedding generation (local, no API key needed)
-fastembed = "5"
-
-#Qdrant vector database client
-qdrant-client = "1.13"
+[dev-dependencies]
+logai-store = { path = "../logai-store", features = ["test-util"] }
+logai-embed = { path = "../logai-embed", features = ["test-util"] }
+tokio = { version = "1", features = ["full", "test-util"] }
