@@ -27,7 +27,11 @@ pub enum SinkError {
 /// ChannelSink (Lite), HttpSink (`stratum collect`).
 #[async_trait]
 pub trait LogSink: Send + Sync + 'static {
-    /// Queue or deliver every entry in `entries`.
+    /// Queue or deliver every entry in `entries`, all or nothing.
+    ///
+    /// The batch is consumed even when this returns an error. A caller that
+    /// wants to retry (for example on `Full` or `Unavailable`) must keep its
+    /// own copy, such as a clone made before the call.
     async fn send(&self, entries: Vec<LogEntry>) -> Result<(), SinkError>;
 }
 

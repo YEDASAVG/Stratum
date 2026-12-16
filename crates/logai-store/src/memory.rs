@@ -133,8 +133,8 @@ impl LogStore for MemoryStore {
             .iter()
             .filter(|r| query.service.as_ref().is_none_or(|s| &r.service == s))
             .filter(|r| query.level.is_none_or(|l| r.level == l))
-            .filter(|r| query.since.is_none_or(|t| r.timestamp >= t))
-            .filter(|r| query.until.is_none_or(|t| r.timestamp <= t))
+            .filter(|r| query.since.is_none_or(|t| r.timestamp >= to_ms(t)))
+            .filter(|r| query.until.is_none_or(|t| r.timestamp <= to_ms(t)))
             .filter(|r| words.is_empty() || text_matches(&r.message, &words))
             .cloned()
             .collect();
@@ -154,7 +154,7 @@ impl LogStore for MemoryStore {
 
     async fn stats(&self, now: DateTime<Utc>) -> StoreResult<LogStats> {
         let logs = lock(&self.logs);
-        let day_ago = now - chrono::Duration::hours(24);
+        let day_ago = to_ms(now) - chrono::Duration::hours(24);
         let services: HashSet<&str> = logs.iter().map(|r| r.service.as_str()).collect();
         Ok(LogStats {
             total_logs: logs.len() as u64,
@@ -174,7 +174,7 @@ impl LogStore for MemoryStore {
         let logs = lock(&self.logs);
         let rows: Vec<&LogRow> = logs
             .iter()
-            .filter(|r| r.service == service && r.timestamp > since)
+            .filter(|r| r.service == service && r.timestamp > to_ms(since))
             .collect();
         Ok(metric_of(&rows, metric))
     }
@@ -188,7 +188,7 @@ impl LogStore for MemoryStore {
         let mut buckets: HashMap<i64, Vec<&LogRow>> = HashMap::new();
         for r in logs
             .iter()
-            .filter(|r| r.service == query.service && r.timestamp > query.since)
+            .filter(|r| r.service == query.service && r.timestamp > to_ms(query.since))
         {
             let key = r.timestamp.timestamp_millis().div_euclid(width);
             buckets.entry(key).or_default().push(r);
@@ -214,7 +214,7 @@ impl LogStore for MemoryStore {
     async fn delete_older_than(&self, cutoff: DateTime<Utc>) -> StoreResult<u64> {
         let mut logs = lock(&self.logs);
         let before = logs.len();
-        logs.retain(|r| r.timestamp >= cutoff);
+        logs.retain(|r| r.timestamp >= to_ms(cutoff));
         Ok((before - logs.len()) as u64)
     }
 }
@@ -273,13 +273,16 @@ impl VectorStore for MemoryStore {
         limit: usize,
     ) -> StoreResult<Vec<VectorHit>> {
         check_dim(vector)?;
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
         let vectors = lock(&self.vectors);
         let mut hits: Vec<VectorHit> = vectors
             .iter()
             .filter(|(_, (_, p))| filter.service.as_ref().is_none_or(|s| &p.service == s))
             .filter(|(_, (_, p))| filter.level.is_none_or(|l| p.level == l))
-            .filter(|(_, (_, p))| filter.since.is_none_or(|t| p.timestamp >= t))
-            .filter(|(_, (_, p))| filter.until.is_none_or(|t| p.timestamp <= t))
+            .filter(|(_, (_, p))| filter.since.is_none_or(|t| p.timestamp >= to_ms(t)))
+            .filter(|(_, (_, p))| filter.until.is_none_or(|t| p.timestamp <= to_ms(t)))
             .map(|(id, (v, p))| VectorHit {
                 id: *id,
                 score: cosine(vector, v),
@@ -298,7 +301,7 @@ impl VectorStore for MemoryStore {
     async fn delete_older_than(&self, cutoff: DateTime<Utc>) -> StoreResult<u64> {
         let mut vectors = lock(&self.vectors);
         let before = vectors.len();
-        vectors.retain(|_, (_, p)| p.timestamp >= cutoff);
+        vectors.retain(|_, (_, p)| p.timestamp >= to_ms(cutoff));
         Ok((before - vectors.len()) as u64)
     }
 }

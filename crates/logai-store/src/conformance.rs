@@ -77,7 +77,7 @@ where
     });
 }
 
-/// Expands into one `#[test]` per `LogStore` case (L01 to L14).
+/// Expands into one `#[test]` per `LogStore` case (L01 to L15).
 ///
 /// The argument is a closure returning a future of `Arc<dyn LogStore>` or
 /// `Option<Arc<dyn LogStore>>` (None skips). It is called once per case.
@@ -100,11 +100,12 @@ macro_rules! log_store_conformance {
             l12_large_message_and_unicode,
             l13_concurrent_writers_and_readers,
             l14_ensure_ready_twice,
+            l15_nanosecond_bounds,
         }
     };
 }
 
-/// Expands into one `#[test]` per `VectorStore` case (V01 to V10).
+/// Expands into one `#[test]` per `VectorStore` case (V01 to V11).
 ///
 /// The argument is a closure returning a future of `Arc<dyn VectorStore>` or
 /// `Option<Arc<dyn VectorStore>>` (None skips). It is called once per case.
@@ -123,6 +124,7 @@ macro_rules! vector_store_conformance {
             v08_wrong_dimension,
             v09_cosine_score,
             v10_ensure_ready_twice,
+            v11_sub_second_bounds,
         }
     };
 }
@@ -656,6 +658,15 @@ pub async fn l05_text_search(store: Arc<dyn LogStore>) {
             "text {hostile:?} must not match everything ({} rows)",
             rows.len()
         );
+        let has_empty_word = hostile
+            .split_whitespace()
+            .any(|w| !w.chars().any(char::is_alphanumeric));
+        if has_empty_word {
+            assert!(
+                rows.is_empty(),
+                "text {hostile:?} has a word without letters or digits, so it matches nothing"
+            );
+        }
     }
 }
 
@@ -890,6 +901,21 @@ pub async fn l09_bucket_stats(store: Arc<dyn LogStore>) {
         .await
         .expect("bucket_stats");
     assert_bucket_stats(later, 2.0, 2.0, 2, "error_count later since");
+
+    let err = store
+        .bucket_stats(&BucketQuery {
+            service: "api".into(),
+            metric: Metric::ErrorCount,
+            since,
+            bucket_secs: 0,
+            skip_zero_buckets: false,
+        })
+        .await
+        .expect_err("bucket_secs 0 must fail");
+    assert!(
+        matches!(err, StoreError::InvalidInput(_)),
+        "bucket_secs 0: expected InvalidInput, got {err:?}"
+    );
 }
 
 /// L10: deletes return the count and the rows vanish everywhere.
@@ -1105,6 +1131,55 @@ pub async fn l14_ensure_ready_twice(store: Arc<dyn LogStore>) {
     );
 }
 
+/// L15: bounds and cutoffs with a sub-millisecond part are truncated to
+/// whole milliseconds before comparing.
+pub async fn l15_nanosecond_bounds(store: Arc<dyn LogStore>) {
+    ready_logs(&store).await;
+    let t = base() + ms(1000);
+    let ns = chrono::Duration::nanoseconds;
+    let before = entry(t - ms(1), LogLevel::Info, "api", "before");
+    let at = entry(t, LogLevel::Error, "api", "at");
+    let after = entry(t + ms(1), LogLevel::Info, "api", "after");
+    insert(&store, &[before.clone(), at.clone(), after.clone()]).await;
+    let ids = |rows: Vec<LogRow>| -> Vec<Uuid> { rows.into_iter().map(|r| r.id).collect() };
+
+    let rows = run(
+        &store,
+        LogQuery {
+            since: Some(t + ns(500)),
+            limit: 10,
+            ..Default::default()
+        },
+    )
+    .await;
+    assert_eq!(
+        ids(rows),
+        vec![after.id, at.id],
+        "since t + 500 ns is truncated to t, so the row at t is included"
+    );
+
+    let rows = run(
+        &store,
+        LogQuery {
+            until: Some(t + ns(999_999)),
+            limit: 10,
+            ..Default::default()
+        },
+    )
+    .await;
+    assert_eq!(ids(rows), vec![at.id, before.id], "until t + 999999 ns");
+
+    let deleted = store
+        .delete_older_than(t + ns(500))
+        .await
+        .expect("delete_older_than");
+    assert_eq!(
+        deleted, 1,
+        "cutoff t + 500 ns is truncated to t, so the row at t stays"
+    );
+    assert_eq!(store.stats(t).await.expect("stats").total_logs, 2);
+}
+
 // ---------------------------------------------------------------------------
 // VectorStore cases
 // ---------------------------------------------------------------------------
@@ -1178,6 +1253,12 @@ pub async fn v02_upsert_and_search(store: Arc<dyn VectorStore>) {
         .await
         .expect("search");
     assert_eq!(hits.len(), 3, "limit 3");
+
+    let hits = store
+        .search(&points[0].vector, &VectorFilter::default(), 0)
+        .await
+        .expect("search");
+    assert!(hits.is_empty(), "limit 0 gives empty");
 }
 
 /// V03: payload filters apply before the top-k cut.
@@ -1441,6 +1522,30 @@ pub async fn v06_touch(store: Arc<dyn VectorStore>) {
         .expect("search");
     assert_eq!(hits.len(), 1, "since filter uses the touched timestamp");
 
+    // Two touches of the same id in one call: both counts add, newest time wins.
+    let (id_a, id_b) = (Uuid::new_v4(), Uuid::new_v4());
+    store
+        .touch(vec![
+            VectorTouch {
+                id: HIGH_ID,
+                log_id: id_a,
+                timestamp: t0 + secs(50),
+                add_occurrences: 1,
+            },
+            VectorTouch {
+                id: HIGH_ID,
+                log_id: id_b,
+                timestamp: t0 + secs(40),
+                add_occurrences: 2,
+            },
+        ])
+        .await
+        .expect("touch twice in one call");
+    let p = payload_of(&store, &v, HIGH_ID).await;
+    assert_eq!(p.occurrences, 10, "both touches in one call add up");
+    assert_eq!(p.timestamp, t0 + secs(50), "the newest touch wins");
+    assert_eq!(p.log_id, id_a, "log_id of the newest touch");
+
     store.touch(Vec::new()).await.expect("empty touch");
 }
 
@@ -1592,5 +1697,82 @@ pub async fn v10_ensure_ready_twice(store: Arc<dyn VectorStore>) {
         store.count().await.expect("count"),
         1,
         "data survives ensure_ready"
+    );
+}
+
+/// V11: payload time bounds work to the millisecond, not to the second
+/// (Full must not filter on whole-second timestamps).
+pub async fn v11_sub_second_bounds(store: Arc<dyn VectorStore>) {
+    ready_vectors(&store).await;
+    let ns = chrono::Duration::nanoseconds;
+    upsert(
+        &store,
+        vec![
+            point(
+                1,
+                seeded_vector(1100),
+                payload("api", LogLevel::Info, base() + ms(1500), "at 1.5 s"),
+            ),
+            point(
+                2,
+                seeded_vector(1101),
+                payload("api", LogLevel::Info, base() + ms(900), "at 0.9 s"),
+            ),
+        ],
+    )
+    .await;
+    let ids = |since: Option<DateTime<Utc>>, until: Option<DateTime<Utc>>| {
+        let store = store.clone();
+        async move {
+            let filter = VectorFilter {
+                since,
+                until,
+                ..Default::default()
+            };
+            store
+                .search(&seeded_vector(1100), &filter, 10)
+                .await
+                .expect("search")
+                .into_iter()
+                .map(|h| h.id)
+                .collect::<HashSet<u64>>()
+        }
+    };
+
+    assert_eq!(
+        ids(None, Some(base() + secs(1))).await,
+        HashSet::from([2]),
+        "until 1 s excludes the point at 1.5 s"
+    );
+    assert_eq!(
+        ids(Some(base() + ms(1200)), None).await,
+        HashSet::from([1]),
+        "since 1.2 s includes 1.5 s and excludes 0.9 s"
+    );
+    assert_eq!(
+        ids(Some(base() + ms(1500) + ns(300)), None).await,
+        HashSet::from([1]),
+        "since 1.5 s + 300 ns is truncated to 1.5 s, so it is included"
+    );
+    assert_eq!(
+        ids(Some(base() + ms(900)), Some(base() + ms(1500))).await,
+        HashSet::from([1, 2]),
+        "both bounds inclusive to the millisecond"
+    );
+
+    let deleted = store
+        .delete_older_than(base() + ms(1200))
+        .await
+        .expect("delete_older_than");
+    assert_eq!(deleted, 1, "only the point at 0.9 s is older than 1.2 s");
+    let deleted = store
+        .delete_older_than(base() + ms(1500) + ns(700))
+        .await
+        .expect("delete_older_than");
+    assert_eq!(deleted, 0, "cutoff 1.5 s + 700 ns is truncated to 1.5 s");
+    assert_eq!(
+        store.count().await.expect("count"),
+        1,
+        "the 1.5 s point stays"
     );
 }

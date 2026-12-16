@@ -4,6 +4,7 @@
 //! One `Embedder` is shared by the API and the ingest worker. The model runs
 //! on blocking threads, never on async worker threads.
 
+use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, Weak};
 use std::time::Duration;
@@ -127,7 +128,13 @@ impl Embedder {
         let weak = Arc::downgrade(&embedder);
         let spawned = std::thread::Builder::new()
             .name("embed-load".into())
-            .spawn(move || load_loop(weak, cache_dir));
+            .spawn(move || {
+                load_loop(
+                    weak,
+                    move || try_load(cache_dir.clone()),
+                    LOAD_RETRY_INTERVAL,
+                )
+            });
         if let Err(e) = spawned {
             embedder.state.send_replace(EmbedState::Failed(format!(
                 "could not start the model loader thread: {e}"
@@ -249,13 +256,30 @@ fn try_load(cache_dir: Option<PathBuf>) -> Result<TextEmbedding, String> {
     TextEmbedding::try_new(options).map_err(|e| format!("{e:#}"))
 }
 
-fn load_loop(weak: Weak<Embedder>, cache_dir: Option<PathBuf>) {
+/// Text of a panic payload, for the `Failed` message.
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic".to_string()
+    }
+}
+
+/// Calls `load` until it succeeds, waiting `retry` after each failure. A
+/// panic in `load` counts as a failure. Stops once the embedder is dropped.
+fn load_loop<F>(weak: Weak<Embedder>, mut load: F, retry: Duration)
+where
+    F: FnMut() -> Result<TextEmbedding, String>,
+{
     loop {
         if weak.strong_count() == 0 {
             return;
         }
         tracing::info!("loading embedding model (the first start downloads about 90 MB)");
-        let result = try_load(cache_dir.clone());
+        let result = std::panic::catch_unwind(AssertUnwindSafe(&mut load))
+            .unwrap_or_else(|p| Err(format!("model loader panicked: {}", panic_message(&*p))));
         let Some(embedder) = weak.upgrade() else {
             return;
         };
@@ -268,14 +292,14 @@ fn load_loop(weak: Weak<Embedder>, cache_dir: Option<PathBuf>) {
             Err(msg) => {
                 tracing::warn!(
                     error = %msg,
-                    retry_in_secs = LOAD_RETRY_INTERVAL.as_secs(),
+                    retry_in_secs = retry.as_secs(),
                     "embedding model failed to load; search and chat answer 503 until it loads"
                 );
                 embedder.state.send_replace(EmbedState::Failed(msg));
             }
         }
         drop(embedder);
-        std::thread::sleep(LOAD_RETRY_INTERVAL);
+        std::thread::sleep(retry);
     }
 }
 
@@ -432,11 +456,14 @@ pub fn dedup_id(service: &str, level: LogLevel, message: &str) -> u64 {
     xxhash_rust::xxh3::xxh3_64(key.as_bytes())
 }
 
-/// Point id for one log when dedup is off: the first 8 bytes of the UUID,
-/// read big-endian.
+/// Point id for one log when dedup is off: `xxh3_64` (seed 0) of the 16
+/// bytes of the UUID, in the order `Uuid::as_bytes` gives them. Hashing all
+/// bytes keeps ids spread out for UUID versions whose first bytes are a
+/// timestamp (v7). Also the id a v0.2.0 Qdrant point (UUID id) reports.
+///
+/// Part of the storage format: a change only creates new points.
 pub fn point_id_for_log(id: Uuid) -> u64 {
-    let b = id.as_bytes();
-    u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+    xxhash_rust::xxh3::xxh3_64(id.as_bytes())
 }
 
 #[cfg(test)]
@@ -622,15 +649,31 @@ mod tests {
     }
 
     #[test]
-    fn point_id_is_first_8_bytes_big_endian() {
+    fn point_id_golden_values() {
+        // Stored on disk. Cross-checked with the reference C tool:
+        // printf '\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10' | xxhsum -H3
         let id = Uuid::from_bytes([
-            0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-            0xff, 0xff,
+            0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e,
+            0x0f, 0x10,
         ]);
-        assert_eq!(point_id_for_log(id), 0x0102_0304_0506_0708);
-        let high = Uuid::from_bytes([0xff; 16]);
-        assert_eq!(point_id_for_log(high), u64::MAX);
+        assert_eq!(point_id_for_log(id), POINT_GOLDEN[0]);
+        let parsed = Uuid::parse_str("550e8400-e29b-41d4-a716-446655440000").unwrap();
+        assert_eq!(point_id_for_log(parsed), POINT_GOLDEN[1]);
+        assert_eq!(point_id_for_log(Uuid::nil()), POINT_GOLDEN[2]);
+        // Two UUIDs that share their first 8 bytes still get different ids.
+        let mut other = *id.as_bytes();
+        other[15] ^= 1;
+        assert_ne!(
+            point_id_for_log(id),
+            point_id_for_log(Uuid::from_bytes(other))
+        );
     }
+
+    const POINT_GOLDEN: [u64; 3] = [
+        0xEB5A_EB9A_3245_0F6A,
+        0xF25F_3467_EB84_D6E6,
+        0xD0A6_6A65_C752_8968,
+    ];
 
     #[test]
     fn embed_state_strings() {
@@ -733,5 +776,56 @@ mod tests {
         let e = Embedder::unloaded();
         e.fake_set_state(EmbedState::Ready);
         assert_eq!(e.state(), EmbedState::Loading);
+    }
+
+    #[test]
+    fn load_loop_survives_a_panicking_loader_and_stops_when_dropped() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc;
+        use std::time::Instant;
+
+        let embedder = Arc::new(Embedder::unloaded());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (go_tx, go_rx) = mpsc::channel::<()>();
+        let loader = {
+            let calls = calls.clone();
+            move || -> Result<TextEmbedding, String> {
+                let n = calls.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    panic!("boom in loader");
+                }
+                // Later attempts wait for the test, so it can see each state.
+                match go_rx.recv() {
+                    Ok(()) => Err(format!("attempt {n} failed")),
+                    Err(_) => Err("test finished".into()),
+                }
+            }
+        };
+        let weak = Arc::downgrade(&embedder);
+        let handle = std::thread::spawn(move || load_loop(weak, loader, Duration::from_millis(5)));
+
+        let wait_for = |pred: &dyn Fn(&EmbedState) -> bool, what: &str| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !pred(&embedder.state()) {
+                assert!(Instant::now() < deadline, "timed out waiting for {what}");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        wait_for(
+            &|s| s.error() == Some("model loader panicked: boom in loader"),
+            "the panic to become Failed",
+        );
+        go_tx.send(()).unwrap();
+        wait_for(
+            &|s| s.error() == Some("attempt 1 failed"),
+            "the retry after the panic",
+        );
+        assert!(calls.load(Ordering::SeqCst) >= 2, "retried after the panic");
+
+        drop(embedder);
+        drop(go_tx);
+        handle
+            .join()
+            .expect("load_loop thread ends once the embedder is dropped");
     }
 }

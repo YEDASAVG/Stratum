@@ -1,4 +1,14 @@
 //! Storage interfaces shared by Full (ClickHouse + Qdrant) and Lite (SQLite).
+//!
+//! Rules every backend follows:
+//!
+//! - Read your writes: a write is visible to every later call once it has
+//!   returned `Ok` (Qdrant writes use `wait = true`, counts are exact,
+//!   ClickHouse inserts are never fire-and-forget async inserts).
+//! - Delivery is at least once: callers retry failed calls, so a retried
+//!   `insert_batch` may store some rows twice. Nothing deduplicates logs.
+//! - Every time given to a store (bounds, cutoffs, `now`) is truncated to
+//!   whole milliseconds before it is compared, the same as stored times.
 
 use std::collections::HashSet;
 
@@ -28,15 +38,26 @@ pub type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
 pub type StoreResult<T> = Result<T, StoreError>;
 
 /// What went wrong in a store call.
+///
+/// The split between `Unavailable` and `Backend` decides whether the ingest
+/// pipeline waits and retries (`Unavailable`) or starts isolating bad rows
+/// (`Backend`), so overload must never be reported as `Backend`.
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
-    /// Cannot reach the backend, or it timed out. Safe to retry later.
+    /// The backend cannot serve the call right now; the same call should
+    /// work later. Network errors, timeouts, overload and resource limits:
+    /// ClickHouse error codes 159 (timeout), 202 (too many simultaneous
+    /// queries), 241 (memory limit), 252 (too many parts); Qdrant
+    /// `UNAVAILABLE`, `RESOURCE_EXHAUSTED`, `DEADLINE_EXCEEDED` (and HTTP
+    /// 429/502/503/504); SQLite `BUSY`, `LOCKED`, `FULL`, `IOERR`.
     #[error("storage unavailable: {0}")]
     Unavailable(#[source] BoxError),
     /// The caller passed something the store cannot accept. Do not retry.
     #[error("invalid input: {0}")]
     InvalidInput(String),
-    /// The backend answered with an error. The same call may fail again.
+    /// The backend rejected the request itself (bad data, schema mismatch,
+    /// constraint failure). The same call will likely fail again. Anything
+    /// not clearly caused by the request is `Unavailable` instead.
     #[error("storage error: {0}")]
     Backend(#[source] BoxError),
     /// The store was shut down.
@@ -101,6 +122,9 @@ pub struct LogQuery {
     /// Keyword search on the message. Split on whitespace; every word must
     /// appear, case-insensitive, as a whole word or as the start of a word.
     /// Characters with meaning in a query language are taken literally.
+    /// A word with no letters or digits matches nothing. Only whitespace
+    /// means no text filter. Full (substring match) may return more rows
+    /// than Lite (FTS5 word match) for the same words.
     pub text: Option<String>,
     /// 0 returns an empty list. Values above MAX_QUERY_LIMIT are clamped.
     pub limit: u32,
@@ -161,7 +185,7 @@ pub struct BucketQuery {
     /// Only rows with timestamp > since (strict). No upper bound.
     pub since: DateTime<Utc>,
     /// Bucket width in seconds, aligned to the Unix epoch.
-    /// 300 reproduces ClickHouse toStartOfFiveMinutes.
+    /// 300 reproduces ClickHouse toStartOfFiveMinutes. 0 is InvalidInput.
     pub bucket_secs: u32,
     /// Leave out buckets whose metric value is 0. Buckets without any rows
     /// never exist, with or without this flag.
@@ -272,7 +296,8 @@ pub struct VectorFilter {
 /// One result of `VectorStore::search`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct VectorHit {
-    /// Point id.
+    /// Point id. A v0.2.0 Qdrant point, whose id is the log UUID, reports
+    /// `logai_embed::point_id_for_log(uuid)`.
     pub id: u64,
     /// Cosine similarity in [-1, 1]; higher is closer.
     pub score: f32,
@@ -295,10 +320,12 @@ pub trait VectorStore: Send + Sync + 'static {
     /// Which of `ids` exist.
     async fn existing_ids(&self, ids: &[u64]) -> StoreResult<HashSet<u64>>;
 
-    /// Apply "seen again" updates. Unknown ids are skipped.
+    /// Apply "seen again" updates. Unknown ids are skipped. Several touches
+    /// of one id in one call all count (occurrences add up, newest time wins).
     async fn touch(&self, touches: Vec<VectorTouch>) -> StoreResult<()>;
 
     /// Up to `limit` hits (clamped to MAX_SEARCH_LIMIT), best first.
+    /// `limit` 0 returns an empty list.
     async fn search(
         &self,
         vector: &[f32],
