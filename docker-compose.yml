@@ -58,6 +58,33 @@ services:
       timeout: 3s
       retries: 5
 
+  # Bundled local LLM (optional). Only starts with the "ollama" profile:
+  #   COMPOSE_PROFILES=ollama in .env (setup.sh option 2 writes it), or
+  #   docker compose --profile ollama up -d
+  # Then set OLLAMA_URL=http://ollama:11434 so the API uses it, and pull the
+  # model once: docker compose exec ollama ollama pull llama3.2:3b
+  # Runs on CPU. For an NVIDIA GPU add the docker-compose.gpu.yml override.
+  ollama:
+    # Not named OLLAMA_VERSION, which Ollama's own install script reads.
+    image: ollama/ollama:${STRATUM_OLLAMA_IMAGE_TAG:-0.40.22}
+    profiles:
+      - ollama
+    # Host-only port for running the API outside Docker (./dev.sh), which
+    # uses OLLAMA_URL=http://localhost:11435. 11435 avoids clashing with an
+    # Ollama installed on the host, which uses 11434. Change it with
+    # STRATUM_OLLAMA_HOST_PORT.
+    ports:
+      - "127.0.0.1:${STRATUM_OLLAMA_HOST_PORT:-11435}:11434"
+    volumes:
+      - ollama_data:/root/.ollama  # Downloaded models survive restarts
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    restart: unless-stopped
+
   # ============================================
   # Application Services
   # ============================================
@@ -77,11 +104,20 @@ services:
       - NATS_URL=nats:4222
       - QDRANT_URL=http://qdrant:6334
       - CLICKHOUSE_URL=http://clickhouse:8123
-      - LLM_PROVIDER=${LLM_PROVIDER:-groq}
-      - GROQ_API_KEY=${GROQ_API_KEY:-}
-      - GROQ_MODEL=${GROQ_MODEL:-openai/gpt-oss-20b}
+      # Empty means Ollama, the API's default. Passed through as-is so the
+      # API can warn when an older .env has a Groq key but no LLM_PROVIDER.
+      # Set LLM_PROVIDER=groq (and GROQ_API_KEY) for the optional Groq cloud API.
+      - LLM_PROVIDER=${LLM_PROVIDER:-}
+      # Ollama on the host by default. The bundled container uses
+      # http://ollama:11434 instead.
       - OLLAMA_URL=${OLLAMA_URL:-http://host.docker.internal:11434}
       - OLLAMA_MODEL=${OLLAMA_MODEL:-llama3.2:3b}
+      - OLLAMA_NUM_CTX=${OLLAMA_NUM_CTX:-8192}
+      # Per model call. Keep below API_PROXY_TIMEOUT_MS / 1000 (dashboard).
+      - OLLAMA_TIMEOUT_SECS=${OLLAMA_TIMEOUT_SECS:-240}
+      - OLLAMA_KEEP_ALIVE=${OLLAMA_KEEP_ALIVE:-30m}
+      - GROQ_API_KEY=${GROQ_API_KEY:-}
+      - GROQ_MODEL=${GROQ_MODEL:-openai/gpt-oss-20b}
       - LOGAI_MAX_CONTEXT_LOGS=${LOGAI_MAX_CONTEXT_LOGS:-25}
       - LOGAI_API_KEY=${LOGAI_API_KEY:-}
       # Optional. Unset leaves query classification on the rules path.
@@ -95,6 +131,11 @@ services:
         condition: service_healthy
       qdrant:
         condition: service_healthy
+      # No depends_on for the bundled ollama service on purpose: an optional
+      # dependency needs Docker Compose 2.20 or newer, and the API does not
+      # need Ollama to start. It checks Ollama in the background (retrying
+      # for about 30 seconds) and chat answers with HTTP 503 and a hint
+      # until Ollama is ready.
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:3000/health"]
       interval: 10s
@@ -159,7 +200,8 @@ services:
       - API_INTERNAL_URL=http://api:3000
       # Sent to the API as X-API-Key when set. Stays on the server.
       - LOGAI_API_KEY=${LOGAI_API_KEY:-}
-      - API_PROXY_TIMEOUT_MS=${API_PROXY_TIMEOUT_MS:-120000}
+      # Default and maximum 300000 (5 minutes) for slow local models.
+      - API_PROXY_TIMEOUT_MS=${API_PROXY_TIMEOUT_MS:-300000}
       # Optional host names the dashboard answers to (blocks DNS rebinding).
       - DASHBOARD_ALLOWED_HOSTS=${DASHBOARD_ALLOWED_HOSTS:-}
     depends_on:
@@ -170,5 +212,6 @@ services:
 volumes:
   nats_data:
   clickhouse_data:
-  qdrant_data:      
+  qdrant_data:
+  ollama_data:
     

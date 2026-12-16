@@ -82,6 +82,8 @@ export interface Stats {
   services_count: number
   embeddings_count: number
   storage_mb: number
+  /** Active LLM, for example "ollama • llama3.2:3b". Missing on older APIs. */
+  llm_provider?: string
 }
 
 export async function fetchLogs(params?: {

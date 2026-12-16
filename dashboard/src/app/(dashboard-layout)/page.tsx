@@ -157,7 +157,7 @@ export default function OverviewPage() {
             </div>
             <div>
               <p className="text-muted-foreground">LLM Provider</p>
-              <p className="font-medium">Groq</p>
+              <p className="font-medium">{stats?.llm_provider ?? "Unknown"}</p>
             </div>
           </div>
         </CardContent>

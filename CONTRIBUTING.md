@@ -11,7 +11,7 @@ cargo build --workspace
 cargo test --workspace
 ```
 
-To run the full stack locally, use `./setup.sh` (Docker Compose). See the README for Groq or Ollama setup.
+To run the full stack locally, use `./setup.sh` (Docker Compose). See the README for Ollama (the default) or Groq setup.
 
 `setup.sh` and `docker compose up` run the published images from GHCR, not your local code. To run your changes in Docker, build the images from source with the override file:
 

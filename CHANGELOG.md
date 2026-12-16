@@ -5,11 +5,24 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Upgrading from 0.1
+- Ollama is now the default LLM provider. If your `.env` has a `GROQ_API_KEY` but no `LLM_PROVIDER` line, Stratum switches to Ollama: add `LLM_PROVIDER=groq` to keep using Groq. `./setup.sh` and the API log a warning in that case. A `.env` made by the 0.1 `./setup.sh` already has `LLM_PROVIDER` set and is not affected.
+
 ### Added
 - Prebuilt Docker images on GitHub Container Registry for linux/amd64 and linux/arm64: `ghcr.io/yedasavg/stratum` (API, worker, anomaly runner and CLI tools) and `ghcr.io/yedasavg/stratum-dashboard`. A fresh install pulls them instead of compiling Rust, so it starts in about a minute ([#13](https://github.com/YEDASAVG/Stratum/issues/13)).
 - `STRATUM_VERSION` in `.env` pins which image release Compose runs (default `latest`) ([#13](https://github.com/YEDASAVG/Stratum/issues/13)).
 - `docker-compose.build.yml` builds the images from source: `docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build` ([#13](https://github.com/YEDASAVG/Stratum/issues/13)).
 - A release workflow publishes the images on every `vX.Y.Z` tag once CI has passed on that commit (see `RELEASING.md`), and pull requests that touch the Dockerfiles, Rust code, dashboard or Compose files now check that both images still build ([#13](https://github.com/YEDASAVG/Stratum/issues/13)).
+- Bundled Ollama option: an `ollama` service behind the `ollama` Compose profile, with a persistent model volume and a health check. `./setup.sh` now offers three choices (Ollama on this machine, Ollama in Docker, Groq cloud); the Docker choice writes `COMPOSE_PROFILES=ollama` and `OLLAMA_URL=http://ollama:11434` to `.env` and downloads the model after the stack starts ([#14](https://github.com/YEDASAVG/Stratum/issues/14)).
+- `docker-compose.gpu.yml` override to run the bundled Ollama on an NVIDIA GPU ([#14](https://github.com/YEDASAVG/Stratum/issues/14)).
+- Startup model check: with Ollama selected, the API checks `/api/tags` in the background at startup (retrying for about 30 seconds while Ollama starts) and logs what to do if Ollama is unreachable or the model is not pulled. It never blocks or stops startup ([#14](https://github.com/YEDASAVG/Stratum/issues/14)).
+- `OLLAMA_TIMEOUT_SECS` (default 240, per model call): a stalled or very slow Ollama now ends with HTTP 503 and a hint instead of hanging chat forever ([#14](https://github.com/YEDASAVG/Stratum/issues/14)).
+- `OLLAMA_KEEP_ALIVE` (default 30m) keeps the model loaded between questions instead of Ollama's 5 minutes ([#14](https://github.com/YEDASAVG/Stratum/issues/14)).
+- The bundled Ollama container listens on `127.0.0.1:11435` (`STRATUM_OLLAMA_HOST_PORT`) for API runs outside Docker; `./dev.sh` uses it automatically ([#14](https://github.com/YEDASAVG/Stratum/issues/14)).
+- `./setup.sh` warns when Ollama on a Linux host only listens on 127.0.0.1, which Docker containers cannot reach ([#14](https://github.com/YEDASAVG/Stratum/issues/14)).
+- `OLLAMA_NUM_CTX` (default 8192). Ollama's own smaller default silently cut long chat prompts ([#14](https://github.com/YEDASAVG/Stratum/issues/14)).
+- The dashboard shows the active LLM provider and model instead of always saying "Groq" ([#14](https://github.com/YEDASAVG/Stratum/issues/14)).
+
 
 ### Fixed
 - The dashboard now works when opened from another machine. The browser calls the dashboard's own `/api` routes and the dashboard server forwards them to the API, so no host or IP is baked into the build and `STRATUM_HOST` is no longer needed ([#12](https://github.com/YEDASAVG/Stratum/issues/12)).
@@ -21,6 +34,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - New optional `DASHBOARD_ALLOWED_HOSTS` setting: the dashboard refuses requests for any other host name, which blocks DNS rebinding ([#12](https://github.com/YEDASAVG/Stratum/issues/12)).
 
 ### Changed
+- The dashboard now waits up to 5 minutes for the API by default (`API_PROXY_TIMEOUT_MS=300000`, also the maximum), up from 2 minutes, because the default local model on CPU can be slow ([#14](https://github.com/YEDASAVG/Stratum/issues/14)).
+- Ollama is now the default LLM provider everywhere (code, Docker Compose, `.env.example`, setup scripts), so Stratum runs locally out of the box and works offline after the first download of images and the model. Groq stays fully supported as an opt-in cloud choice with `LLM_PROVIDER=groq`. An unset or empty `LLM_PROVIDER` now means Ollama. For an unknown value the API logs a warning and uses Ollama, while `./setup.sh` and `./start.sh` stop with an error ([#14](https://github.com/YEDASAVG/Stratum/issues/14)).
+- Clearer chat errors: when Ollama is unreachable, the model is missing, Ollama runs out of memory, crashes, is busy or times out, `OLLAMA_URL` has a wrong path, or Groq is selected without `GROQ_API_KEY`, `/api/chat` and `/api/ask` answer with HTTP 503 and a short fix (for example `Run: ollama pull llama3.2:3b`) instead of an opaque 500. Other errors stay 500. Passwords in `OLLAMA_URL` are never shown in messages or logs ([#14](https://github.com/YEDASAVG/Stratum/issues/14)).
+- Selecting Groq without an API key no longer crashes the API at startup. It logs the problem, search and the dashboard keep working, and chat returns the 503 hint ([#14](https://github.com/YEDASAVG/Stratum/issues/14)).
 - The dashboard Docker image pins pnpm 10.8.1 instead of the latest release, for reproducible builds.
 - `setup.sh` downloads the prebuilt images instead of building them. If the Stratum images cannot be downloaded (no network access to ghcr.io, no images for that version yet, or the images are not public yet) it says so and builds from source. Docker Hub problems with the infrastructure images are reported separately. `STRATUM_BUILD_FROM_SOURCE=1 ./setup.sh` always builds ([#13](https://github.com/YEDASAVG/Stratum/issues/13)).
 - The backend image now runs as a non-root user (uid 10001), pins Rust 1.100.1 instead of `rust:latest`, and caches compiled dependencies properly with cargo-chef, so a code-only change rebuilds only Stratum's own crates instead of every dependency ([#13](https://github.com/YEDASAVG/Stratum/issues/13)).

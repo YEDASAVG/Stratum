@@ -186,11 +186,12 @@ pub async fn ask_logs(
 
     info!(reranked_count = logs.len(), "Logs reranked");
 
-    let rag_response = state
-        .rag_engine
-        .query(&params.q, logs)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let rag_response = state.rag_engine.query(&params.q, logs).await.map_err(|e| {
+        match e.unavailable_message() {
+            Some(msg) => (StatusCode::SERVICE_UNAVAILABLE, msg.to_string()),
+            None => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        }
+    })?;
 
     let elapsed = start.elapsed().as_millis();
     info!(sources = rag_response.sources_count, provider = %rag_response.provider, time_ms = elapsed, "ASK complete");

@@ -3,11 +3,16 @@
 use crate::causal::{CausalChain, CausalChainAnalyzer};
 use crate::groq_client::GroqClient;
 use crate::jev_client::JevClient;
-use crate::llm_client::{LlmClient, LlmError, LlmProvider};
-use crate::ollama_client::OllamaClient;
+use crate::llm_client::{LlmClient, LlmError, LlmProvider, UnavailableClient};
+use crate::ollama_client::{
+    keep_alive_from_env, num_ctx_from_env, redact_url, timeout_from_env, OllamaClient,
+    DEFAULT_OLLAMA_KEEP_ALIVE, DEFAULT_OLLAMA_MODEL, DEFAULT_OLLAMA_NUM_CTX,
+    DEFAULT_OLLAMA_TIMEOUT_SECS, DEFAULT_OLLAMA_URL,
+};
 use crate::query_analyzer::{AnalyzedQuery, QueryAnalyzer, QueryIntent};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+use std::time::Duration;
 use thiserror::Error;
 
 #[derive(Error, Debug)]
@@ -25,6 +30,18 @@ pub enum RagError {
     CausalError(String),
 }
 
+impl RagError {
+    /// The setup hint when the LLM provider is down or misconfigured (Ollama
+    /// unreachable, model not pulled, Groq key missing). The API returns this
+    /// with HTTP 503 instead of a generic 500.
+    pub fn unavailable_message(&self) -> Option<&str> {
+        match self {
+            RagError::Llm(LlmError::Unavailable(msg)) => Some(msg),
+            _ => None,
+        }
+    }
+}
+
 // RAG engine configuration
 #[derive(Debug, Clone)]
 pub struct RagConfig {
@@ -32,16 +49,24 @@ pub struct RagConfig {
     pub groq_model: String,
     pub ollama_model: String,
     pub ollama_url: String,
+    pub ollama_num_ctx: u32,
+    /// Longest one Ollama answer may take before chat returns 503.
+    pub ollama_timeout: Duration,
+    /// Sent to Ollama as `keep_alive`, for example "30m".
+    pub ollama_keep_alive: String,
     pub max_context_logs: usize,
 }
 
 impl Default for RagConfig {
     fn default() -> Self {
         Self {
-            provider: LlmProvider::Groq,
+            provider: LlmProvider::Ollama,
             groq_model: "openai/gpt-oss-20b".to_string(),
-            ollama_model: "llama3.2:3b".to_string(),
-            ollama_url: "http://localhost:11434".to_string(),
+            ollama_model: DEFAULT_OLLAMA_MODEL.to_string(),
+            ollama_url: DEFAULT_OLLAMA_URL.to_string(),
+            ollama_num_ctx: DEFAULT_OLLAMA_NUM_CTX,
+            ollama_timeout: Duration::from_secs(DEFAULT_OLLAMA_TIMEOUT_SECS),
+            ollama_keep_alive: DEFAULT_OLLAMA_KEEP_ALIVE.to_string(),
             max_context_logs: 10,
         }
     }
@@ -51,10 +76,14 @@ impl RagConfig {
     /// Create config from environment variables
     ///
     /// Environment variables:
-    /// - LLM_PROVIDER: "groq" or "ollama" (default: "groq")
+    /// - LLM_PROVIDER: "ollama" or "groq" (default: "ollama"; unknown values
+    ///   also mean "ollama")
     /// - GROQ_MODEL: Groq model name (default: "openai/gpt-oss-20b")
     /// - OLLAMA_URL: Ollama base URL (default: "http://localhost:11434")
     /// - OLLAMA_MODEL: Ollama model name (default: "llama3.2:3b")
+    /// - OLLAMA_NUM_CTX: Ollama context window in tokens (default: 8192)
+    /// - OLLAMA_TIMEOUT_SECS: Longest one Ollama call may take (default: 240)
+    /// - OLLAMA_KEEP_ALIVE: How long Ollama keeps the model loaded (default: "30m")
     /// - LOGAI_MAX_CONTEXT_LOGS: Max logs in context (default: 10)
     pub fn from_env() -> Self {
         let provider = LlmProvider::from_env();
@@ -63,11 +92,15 @@ impl RagConfig {
             .or_else(|_| std::env::var("LOGAI_GROQ_MODEL"))
             .unwrap_or_else(|_| "openai/gpt-oss-20b".to_string());
 
-        let ollama_url =
-            std::env::var("OLLAMA_URL").unwrap_or_else(|_| "http://localhost:11434".to_string());
-
+        let non_empty = |key: &str| {
+            std::env::var(key)
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        };
+        let ollama_url = non_empty("OLLAMA_URL").unwrap_or_else(|| DEFAULT_OLLAMA_URL.to_string());
         let ollama_model =
-            std::env::var("OLLAMA_MODEL").unwrap_or_else(|_| "llama3.2:3b".to_string());
+            non_empty("OLLAMA_MODEL").unwrap_or_else(|| DEFAULT_OLLAMA_MODEL.to_string());
 
         let max_context_logs = std::env::var("LOGAI_MAX_CONTEXT_LOGS")
             .ok()
@@ -79,6 +112,9 @@ impl RagConfig {
             groq_model,
             ollama_model,
             ollama_url,
+            ollama_num_ctx: num_ctx_from_env(),
+            ollama_timeout: timeout_from_env(),
+            ollama_keep_alive: keep_alive_from_env(),
             max_context_logs,
         }
     }
@@ -120,37 +156,50 @@ pub struct RagEngine {
 }
 
 impl RagEngine {
+    /// Never panics on missing configuration. A selected provider that cannot
+    /// work (for example Groq without a key) is logged here, and chat calls
+    /// return the same hint as a 503 so search and the dashboard keep working.
     pub fn new(config: RagConfig) -> Self {
-        let (client, causal_client): (Arc<dyn LlmClient>, Arc<dyn LlmClient>) =
-            match config.provider {
-                LlmProvider::Ollama => {
-                    tracing::info!(
-                        provider = "ollama",
-                        model = %config.ollama_model,
-                        url = %config.ollama_url,
-                        "Using Ollama LLM"
-                    );
-                    let c1 =
-                        Arc::new(OllamaClient::from_env().expect("Failed to create Ollama client"));
-                    let c2 =
-                        Arc::new(OllamaClient::from_env().expect("Failed to create Ollama client"));
-                    (c1, c2)
-                }
-                LlmProvider::Groq => {
+        let client: Arc<dyn LlmClient> = match config.provider {
+            LlmProvider::Ollama => {
+                tracing::info!(
+                    provider = "ollama",
+                    model = %config.ollama_model,
+                    url = %redact_url(&config.ollama_url),
+                    num_ctx = config.ollama_num_ctx,
+                    timeout_secs = config.ollama_timeout.as_secs(),
+                    keep_alive = %config.ollama_keep_alive,
+                    "Using Ollama LLM"
+                );
+                Arc::new(
+                    OllamaClient::with_num_ctx(
+                        &config.ollama_url,
+                        &config.ollama_model,
+                        config.ollama_num_ctx,
+                    )
+                    .with_timeout(config.ollama_timeout)
+                    .with_keep_alive(&config.ollama_keep_alive),
+                )
+            }
+            LlmProvider::Groq => match GroqClient::from_env(&config.groq_model) {
+                Ok(c) => {
                     tracing::info!(
                         provider = "groq",
                         model = %config.groq_model,
                         "Using Groq LLM"
                     );
-                    let c1 = Arc::new(
-                        GroqClient::from_env(&config.groq_model).expect("GROQ_API_KEY must be set"),
-                    );
-                    let c2 = Arc::new(
-                        GroqClient::from_env(&config.groq_model).expect("GROQ_API_KEY must be set"),
-                    );
-                    (c1, c2)
+                    Arc::new(c)
                 }
-            };
+                Err(_) => {
+                    let msg = "LLM_PROVIDER is groq but GROQ_API_KEY is not set. Add your key \
+                               (from https://console.groq.com) to .env and restart, or set \
+                               LLM_PROVIDER=ollama to use a local model.";
+                    tracing::error!("{msg} Chat will answer with HTTP 503 until this is fixed.");
+                    Arc::new(UnavailableClient::new("groq", &config.groq_model, msg))
+                }
+            },
+        };
+        let causal_client = Arc::clone(&client);
 
         let analyzer = QueryAnalyzer::new();
         let causal_analyzer = CausalChainAnalyzer::new(causal_client);
@@ -329,5 +378,57 @@ RULES:
 
     pub async fn classify(&self, prompt: &str) -> Result<String, RagError> {
         Ok(self.client.generate(prompt).await?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_default_config_uses_ollama() {
+        let config = RagConfig::default();
+        assert_eq!(config.provider, LlmProvider::Ollama);
+        assert_eq!(config.active_model(), "llama3.2:3b");
+    }
+
+    #[tokio::test]
+    async fn test_groq_without_key_does_not_panic_and_reports_503_hint() {
+        // No other test in this crate reads GROQ_API_KEY.
+        std::env::remove_var("GROQ_API_KEY");
+        let engine = RagEngine::new(RagConfig {
+            provider: LlmProvider::Groq,
+            ..RagConfig::default()
+        });
+        assert_eq!(engine.provider_info().0, "groq");
+
+        let err = engine
+            .query("show me errors", vec![r#"{"message":"boom"}"#.to_string()])
+            .await
+            .unwrap_err();
+        let msg = err.unavailable_message().expect("should be a setup hint");
+        assert!(msg.contains("GROQ_API_KEY"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn test_unreachable_ollama_reports_503_hint() {
+        let engine = RagEngine::new(RagConfig {
+            ollama_url: "http://127.0.0.1:1".to_string(),
+            ..RagConfig::default()
+        });
+        let err = engine
+            .query("show me errors", vec![r#"{"message":"boom"}"#.to_string()])
+            .await
+            .unwrap_err();
+        let msg = err.unavailable_message().expect("should be a setup hint");
+        assert!(msg.contains("Cannot reach Ollama"), "{msg}");
+    }
+
+    #[test]
+    fn test_other_errors_are_not_unavailable() {
+        assert!(RagError::NoLogsFound.unavailable_message().is_none());
+        assert!(RagError::Llm(LlmError::ApiError("x".into()))
+            .unavailable_message()
+            .is_none());
     }
 }

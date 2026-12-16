@@ -68,10 +68,20 @@ impl GroqClient {
         }
     }
 
-    /// Create from env GROQ_API_KEY
+    /// Create from env GROQ_API_KEY. An empty key or the `.env.example`
+    /// placeholder counts as missing (Docker Compose passes an empty string
+    /// when the key is not set).
     pub fn from_env(model: impl Into<String>) -> Result<Self, GroqError> {
         let api_key = std::env::var("GROQ_API_KEY").map_err(|_| GroqError::MissingApiKey)?;
+        let api_key = api_key.trim();
+        if !Self::is_usable_key(api_key) {
+            return Err(GroqError::MissingApiKey);
+        }
         Ok(Self::new(api_key, model))
+    }
+
+    fn is_usable_key(key: &str) -> bool {
+        !key.is_empty() && key != "gsk_your_api_key_here"
     }
 
     /// Generate text from prompt (returns GroqError for internal use)
@@ -145,5 +155,12 @@ mod tests {
     fn test_client_creation() {
         let client = GroqClient::new("test-key", "openai/gpt-oss-20b");
         assert_eq!(client.model(), "openai/gpt-oss-20b");
+    }
+
+    #[test]
+    fn test_empty_and_placeholder_keys_are_not_usable() {
+        assert!(!GroqClient::is_usable_key(""));
+        assert!(!GroqClient::is_usable_key("gsk_your_api_key_here"));
+        assert!(GroqClient::is_usable_key("gsk_real"));
     }
 }

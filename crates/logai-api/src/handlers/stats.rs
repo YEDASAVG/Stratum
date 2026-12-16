@@ -59,6 +59,10 @@ pub async fn get_stats(
         services_count,
         embeddings_count,
         storage_mb,
+        llm_provider: {
+            let (provider, model) = state.rag_engine.provider_info();
+            format!("{provider} • {model}")
+        },
     }))
 }
 

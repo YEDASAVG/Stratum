@@ -138,6 +138,8 @@ pub struct StatsResponse {
     pub services_count: u64,
     pub embeddings_count: u64,
     pub storage_mb: f64,
+    /// Active LLM, for example "ollama • llama3.2:3b".
+    pub llm_provider: String,
 }
 
 #[derive(Serialize, Deserialize, clickhouse::Row)]

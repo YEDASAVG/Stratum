@@ -74,15 +74,14 @@ check_prereqs() {
     
     # Check .env for LLM configuration
     if [ ! -f .env ]; then
-        echo -e "${YELLOW}! No .env file found. Creating template...${NC}"
-        if [ -f .env.example ]; then
-            cp .env.example .env
-        else
-            echo "GROQ_API_KEY=your-groq-api-key-here" > .env
+        if [ ! -f .env.example ]; then
+            echo -e "${RED}✗ No .env or .env.example found. Run this from the Stratum folder.${NC}"
+            exit 1
         fi
-        echo -e "${YELLOW}  Please edit .env and add your GROQ_API_KEY, or set LLM_PROVIDER=ollama${NC}"
-        echo -e "${YELLOW}  Get a free Groq key at: https://console.groq.com${NC}"
-        exit 1
+        cp .env.example .env
+        echo -e "${YELLOW}! No .env file found. Created one from .env.example.${NC}"
+        echo -e "${YELLOW}  It uses Ollama on this machine (local, no API key). Edit .env to use the${NC}"
+        echo -e "${YELLOW}  bundled Ollama container (COMPOSE_PROFILES=ollama) or Groq (LLM_PROVIDER=groq).${NC}"
     fi
 
     local provider
@@ -90,21 +89,54 @@ check_prereqs() {
     if [ -z "$provider" ]; then
         provider=$(normalize_str "$(read_env_var "LLM_PROVIDER" .env)")
     fi
-    provider="${provider:-groq}"
+    if [ -z "$provider" ]; then
+        # Before 0.2 the default was Groq. Warn instead of switching silently.
+        local old_groq_key
+        old_groq_key="${GROQ_API_KEY:-$(read_env_var "GROQ_API_KEY" .env)}"
+        if [[ "$old_groq_key" == gsk_* && "$old_groq_key" != "gsk_your_api_key_here" ]]; then
+            echo -e "${YELLOW}! LLM_PROVIDER is not set, so Stratum now uses Ollama (the new default).${NC}"
+            echo -e "${YELLOW}  Your .env has a GROQ_API_KEY. To keep using Groq, add LLM_PROVIDER=groq to .env.${NC}"
+        fi
+    fi
+    provider="${provider:-ollama}"
 
     case "$provider" in
         ollama)
             echo -e "${GREEN}✓${NC} LLM provider configured: ollama (no API key required)"
-            local ollama_config_url ollama_check_url
+            local ollama_config_url ollama_check_url ollama_model profiles
             ollama_config_url="${OLLAMA_URL:-$(read_env_var "OLLAMA_URL" .env)}"
-            ollama_check_url=$(ollama_host_check_url "${ollama_config_url:-http://localhost:11434}")
-            if curl -sf --max-time 3 "${ollama_check_url}/api/tags" > /dev/null 2>&1; then
-                echo -e "${GREEN}✓${NC} Ollama reachable at ${ollama_check_url}"
-            else
-                echo -e "${YELLOW}! Warning: Ollama is not reachable at ${ollama_check_url}${NC}"
-                echo -e "  Make sure Ollama is running (ollama serve) and a model is pulled (e.g. ollama pull llama3.2:3b)"
-            fi
-            echo -e "  Note (Linux): Ollama must listen on 0.0.0.0 (OLLAMA_HOST=0.0.0.0) for Docker containers to reach it."
+            ollama_model="${OLLAMA_MODEL:-$(read_env_var "OLLAMA_MODEL" .env)}"
+            ollama_model="${ollama_model:-llama3.2:3b}"
+            profiles="${COMPOSE_PROFILES:-$(read_env_var "COMPOSE_PROFILES" .env)}"
+            case ",$(printf '%s' "$profiles" | tr -d '[:space:]')," in
+                *,ollama,*)
+                    # This script runs the API on this machine (./dev.sh), where the
+                    # Compose name "ollama" does not resolve.
+                    local ollama_url_host
+                    ollama_url_host=$(printf '%s' "${ollama_config_url%/}" | sed -E 's#^https?://##; s#^[^@/]*@##; s#[:/].*$##')
+                    if [ "$ollama_url_host" = "ollama" ]; then
+                        echo -e "${YELLOW}! Bundled Ollama container: OLLAMA_URL=${ollama_config_url} only works inside Docker.${NC}"
+                        local host_port
+                        host_port="${STRATUM_OLLAMA_HOST_PORT:-$(read_env_var "STRATUM_OLLAMA_HOST_PORT" .env)}"
+                        echo -e "  ./dev.sh runs the API on this machine and switches to http://localhost:${host_port:-11435}"
+                        echo -e "  (the container's host-only port) for you. Use that URL for other runs outside Docker."
+                    else
+                        echo -e "${GREEN}✓${NC} Using the bundled Ollama container"
+                    fi
+                    echo -e "  First run only, download the model: docker compose exec ollama ollama pull ${ollama_model}"
+                    ;;
+                *)
+                    ollama_check_url=$(ollama_host_check_url "${ollama_config_url:-http://localhost:11434}")
+                    if curl -sf --max-time 3 "${ollama_check_url}/api/tags" > /dev/null 2>&1; then
+                        echo -e "${GREEN}✓${NC} Ollama reachable at ${ollama_check_url}"
+                    else
+                        echo -e "${YELLOW}! Warning: Ollama is not reachable at ${ollama_check_url}${NC}"
+                        echo -e "  Make sure Ollama is running (ollama serve) and the model is pulled (ollama pull ${ollama_model})"
+                        echo -e "  Or use the bundled container: set COMPOSE_PROFILES=ollama and OLLAMA_URL=http://ollama:11434 in .env"
+                    fi
+                    echo -e "  Note (Linux): Ollama must listen on 0.0.0.0 (OLLAMA_HOST=0.0.0.0) for Docker containers to reach it."
+                    ;;
+            esac
             ;;
         groq)
             local groq_key
@@ -118,7 +150,7 @@ check_prereqs() {
             echo -e "${GREEN}✓${NC} GROQ_API_KEY configured"
             ;;
         *)
-            echo -e "${RED}✗ Unsupported LLM_PROVIDER '${provider}'. Expected 'groq' or 'ollama'.${NC}"
+            echo -e "${RED}✗ Unsupported LLM_PROVIDER '${provider}'. Expected 'ollama' or 'groq'.${NC}"
             exit 1
             ;;
     esac

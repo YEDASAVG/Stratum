@@ -39,8 +39,107 @@ ollama_host_check_url() {
 abort_eof() {
     echo ""
     echo -e "${RED}✗ Setup aborted: no input received (EOF).${NC}"
-    echo -e "  For non-interactive runs, export LLM_PROVIDER=ollama or GROQ_API_KEY=gsk_... before running ./setup.sh"
+    echo -e "  For non-interactive runs, export one of these before running ./setup.sh:"
+    echo -e "    LLM_PROVIDER=ollama                       (Ollama on this machine)"
+    echo -e "    LLM_PROVIDER=ollama OLLAMA_MODE=bundled   (Ollama in a Docker container)"
+    echo -e "    GROQ_API_KEY=gsk_...                      (Groq cloud)"
     exit 1
+}
+
+# Add :latest to a model name without a tag, the way Ollama does
+ollama_model_with_tag() {
+    local name="$1"
+    case "${name##*/}" in
+        *:*) printf '%s' "$name" ;;
+        *) printf '%s:latest' "$name" ;;
+    esac
+}
+
+# Linux only: true when something listens on the port, but only on loopback
+# (127.x or ::1), so Docker containers cannot reach it
+listens_only_on_loopback() {
+    local port="$1"
+    [ "$(uname -s 2> /dev/null)" = "Linux" ] || return 1
+    command -v ss > /dev/null 2>&1 || return 1
+    local addrs
+    addrs=$(ss -ltn 2> /dev/null | awk 'NR > 1 {print $4}' | grep -E ":${port}\$" || true)
+    [ -n "$addrs" ] || return 1
+    if printf '%s\n' "$addrs" | grep -qvE "^(127\.[0-9.]+|\[::1\])(%[[:alnum:]]+)?:${port}\$"; then
+        return 1
+    fi
+    return 0
+}
+
+warn_loopback_only() {
+    local port="$1"
+    echo ""
+    echo -e "${RED}${BOLD}! Ollama on this machine only listens on 127.0.0.1:${port}.${NC}"
+    echo -e "${RED}  Docker containers, including the Stratum API, cannot reach it, so chat will not work.${NC}"
+    echo -e "  Fix it by making Ollama listen on all interfaces (this also exposes it to your network, so firewall port ${port}):"
+    echo -e "    sudo systemctl edit ollama      # add: [Service] Environment=\"OLLAMA_HOST=0.0.0.0\""
+    echo -e "    sudo systemctl restart ollama"
+    echo -e "  Or run it by hand: OLLAMA_HOST=0.0.0.0 ollama serve"
+    echo -e "  Or use the bundled Ollama container instead (option 2)."
+    echo ""
+}
+
+# True when a comma-separated COMPOSE_PROFILES value includes "ollama"
+profiles_include_ollama() {
+    case ",$(printf '%s' "${1:-}" | tr -d '[:space:]')," in
+        *,ollama,*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# Make sure the bundled Ollama container has the model. Bounded in time and
+# never fatal: Stratum runs without it and chat explains what is missing.
+ensure_bundled_model() {
+    local model="$1"
+    echo ""
+    echo -e "${YELLOW}Checking the bundled Ollama container...${NC}"
+    local tries=0
+    until docker compose exec -T ollama ollama list > /dev/null 2>&1; do
+        tries=$((tries + 1))
+        if [ "$tries" -ge 60 ]; then
+            echo -e "${YELLOW}! The Ollama container did not answer within 60 seconds.${NC}"
+            echo -e "  Check it with: docker compose logs ollama"
+            echo -e "  Then download the model with: docker compose exec ollama ollama pull ${model}"
+            return 0
+        fi
+        sleep 1
+    done
+
+    if docker compose exec -T ollama ollama show "$model" > /dev/null 2>&1; then
+        echo -e "${GREEN}✓${NC} Model ${model} is already downloaded"
+        return 0
+    fi
+
+    local pull_timeout="${OLLAMA_PULL_TIMEOUT:-3600}"
+    echo -e "${YELLOW}Downloading the model ${model} into the bundled Ollama container.${NC}"
+    echo -e "  This happens once. llama3.2:3b is about 2 GB, bigger models are larger, so it can take a while."
+    echo -e "  Gives up after ${pull_timeout} seconds (set OLLAMA_PULL_TIMEOUT to change)."
+    echo -e "  If you stop it, finish later with: docker compose exec ollama ollama pull ${model}"
+
+    local -a pull_cmd
+    if [ -t 0 ] && [ -t 1 ] && timeout --foreground 1 true > /dev/null 2>&1; then
+        # Interactive with GNU timeout: keep the terminal so the progress bar shows
+        pull_cmd=(timeout --foreground "$pull_timeout" docker compose exec ollama ollama pull "$model")
+    elif command -v timeout > /dev/null 2>&1; then
+        pull_cmd=(timeout "$pull_timeout" docker compose exec -T ollama ollama pull "$model")
+    else
+        # No timeout command (for example stock macOS). ollama pull stops on its own when the network fails.
+        pull_cmd=(docker compose exec -T ollama ollama pull "$model")
+    fi
+
+    if "${pull_cmd[@]}"; then
+        echo -e "${GREEN}✓${NC} Model ${model} downloaded"
+        echo -e "  The API checked Ollama at startup, before the download finished, so its log may say"
+        echo -e "  the model is not installed. You can ignore that line: chat uses the model now."
+    else
+        echo -e "${YELLOW}! The model download did not finish.${NC}"
+        echo -e "  Stratum is running, but chat will reply with a setup hint until the model is there."
+        echo -e "  Retry with: docker compose exec ollama ollama pull ${model}"
+    fi
 }
 
 # Read a variable from a .env file without sourcing it
@@ -110,29 +209,52 @@ if [ ! -f .env ]; then
 
     # Determine LLM provider (use exported env vars for non-interactive runs)
     ENV_PROVIDER=$(normalize_str "${LLM_PROVIDER:-}")
+    ENV_OLLAMA_MODE=$(normalize_str "${OLLAMA_MODE:-}")
+    SELECTED_OLLAMA_MODE=""
     if [ -n "$ENV_PROVIDER" ]; then
         SELECTED_PROVIDER="$ENV_PROVIDER"
     elif [ -n "${GROQ_API_KEY:-}" ]; then
         SELECTED_PROVIDER="groq"
+    elif [ -n "$ENV_OLLAMA_MODE" ]; then
+        SELECTED_PROVIDER="ollama"
     else
+        # Suggest the host Ollama when one is already running, otherwise the container
+        DEFAULT_CHOICE="2"
+        if curl -sf --max-time 2 "http://localhost:11434/api/tags" > /dev/null 2>&1; then
+            DEFAULT_CHOICE="1"
+            if listens_only_on_loopback 11434; then
+                warn_loopback_only 11434
+                LOOPBACK_WARNED="1"
+            fi
+        fi
         echo ""
-        echo -e "${YELLOW}${BOLD}Choose your LLM provider:${NC}"
-        echo -e "   1) ${CYAN}Groq${NC}   (cloud, free API key at https://console.groq.com)"
-        echo -e "   2) ${CYAN}Ollama${NC} (local, no API key required)"
+        echo -e "${YELLOW}${BOLD}Choose where Stratum's AI model runs:${NC}"
+        echo -e "   1) ${CYAN}Ollama on this machine${NC}  (already installed, runs locally)"
+        echo -e "   2) ${CYAN}Ollama in Docker${NC}        (bundled container, runs locally, downloads a ~2 GB model once)"
+        echo -e "   3) ${CYAN}Groq cloud${NC}              (optional, fast, free API key, sends log snippets to Groq)"
+        echo -e "   With Ollama, nothing leaves your machine. After the first download of images and the model, it works offline."
         echo ""
-        if ! read -r -p "   Select provider [1/2] (default: 1): " PROVIDER_CHOICE; then
+        if ! read -r -p "   Select [1/2/3] (default: ${DEFAULT_CHOICE}): " PROVIDER_CHOICE; then
             abort_eof
         fi
         PROVIDER_CHOICE_LOWER=$(normalize_str "$PROVIDER_CHOICE")
+        if [ -z "$PROVIDER_CHOICE_LOWER" ]; then
+            PROVIDER_CHOICE_LOWER="$DEFAULT_CHOICE"
+        fi
         case "$PROVIDER_CHOICE_LOWER" in
-            ""|"1"|"groq")
+            "1"|"ollama"|"local"|"host")
+                SELECTED_PROVIDER="ollama"
+                SELECTED_OLLAMA_MODE="host"
+                ;;
+            "2"|"bundled"|"docker"|"container")
+                SELECTED_PROVIDER="ollama"
+                SELECTED_OLLAMA_MODE="bundled"
+                ;;
+            "3"|"groq")
                 SELECTED_PROVIDER="groq"
                 ;;
-            "2"|"ollama")
-                SELECTED_PROVIDER="ollama"
-                ;;
             *)
-                echo -e "${RED}✗ Invalid choice. Please enter 1 (groq) or 2 (ollama).${NC}"
+                echo -e "${RED}✗ Invalid choice. Please enter 1, 2 or 3.${NC}"
                 exit 1
                 ;;
         esac
@@ -143,15 +265,38 @@ if [ ! -f .env ]; then
             set_env_var "LLM_PROVIDER" "$SELECTED_PROVIDER" "$TMP_ENV"
             ;;
         *)
-            echo -e "${RED}✗ Unsupported LLM_PROVIDER '${SELECTED_PROVIDER}'. Expected 'groq' or 'ollama'.${NC}"
+            echo -e "${RED}✗ Unsupported LLM_PROVIDER '${SELECTED_PROVIDER}'. Expected 'ollama' or 'groq'.${NC}"
             exit 1
             ;;
     esac
 
     if [ "$SELECTED_PROVIDER" = "ollama" ]; then
+        if [ -z "$SELECTED_OLLAMA_MODE" ]; then
+            case "$ENV_OLLAMA_MODE" in
+                ""|"host"|"local") SELECTED_OLLAMA_MODE="host" ;;
+                "bundled"|"docker"|"container") SELECTED_OLLAMA_MODE="bundled" ;;
+                *)
+                    echo -e "${RED}✗ Unsupported OLLAMA_MODE '${ENV_OLLAMA_MODE}'. Expected 'host' or 'bundled'.${NC}"
+                    exit 1
+                    ;;
+            esac
+        fi
+        if [ -n "${OLLAMA_MODEL:-}" ]; then
+            set_env_var "OLLAMA_MODEL" "$OLLAMA_MODEL" "$TMP_ENV"
+        fi
+        if [ "$SELECTED_OLLAMA_MODE" = "bundled" ]; then
+            set_env_var "COMPOSE_PROFILES" "ollama" "$TMP_ENV"
+            set_env_var "OLLAMA_URL" "http://ollama:11434" "$TMP_ENV"
+        elif [ -n "${OLLAMA_URL:-}" ]; then
+            set_env_var "OLLAMA_URL" "$OLLAMA_URL" "$TMP_ENV"
+        fi
         mv "$TMP_ENV" .env
         TMP_ENV=""
-        echo -e "${GREEN}✓${NC} Configured Ollama as LLM provider in .env"
+        if [ "$SELECTED_OLLAMA_MODE" = "bundled" ]; then
+            echo -e "${GREEN}✓${NC} Configured the bundled Ollama container as LLM provider in .env"
+        else
+            echo -e "${GREEN}✓${NC} Configured Ollama on this machine as LLM provider in .env"
+        fi
     else
         if [ -n "${GROQ_API_KEY:-}" ]; then
             GROQ_KEY="$GROQ_API_KEY"
@@ -178,25 +323,71 @@ if [ ! -f .env ]; then
     fi
 fi
 
-# Resolve active provider (exported LLM_PROVIDER overrides .env, default groq)
+# Resolve active provider (exported LLM_PROVIDER overrides .env, default ollama)
 ACTIVE_PROVIDER=$(normalize_str "${LLM_PROVIDER:-}")
 if [ -z "$ACTIVE_PROVIDER" ]; then
     ACTIVE_PROVIDER=$(normalize_str "$(read_env_var "LLM_PROVIDER" .env)")
 fi
-ACTIVE_PROVIDER="${ACTIVE_PROVIDER:-groq}"
+if [ -z "$ACTIVE_PROVIDER" ]; then
+    # Before 0.2 the default was Groq. Warn instead of switching silently.
+    OLD_GROQ_KEY="${GROQ_API_KEY:-$(read_env_var "GROQ_API_KEY" .env)}"
+    if [[ "$OLD_GROQ_KEY" == gsk_* && "$OLD_GROQ_KEY" != "gsk_your_api_key_here" ]]; then
+        echo -e "${YELLOW}${BOLD}! LLM_PROVIDER is not set, so Stratum now uses Ollama (the new default).${NC}"
+        echo -e "${YELLOW}  Your .env has a GROQ_API_KEY. To keep using Groq, add LLM_PROVIDER=groq to .env.${NC}"
+    fi
+fi
+ACTIVE_PROVIDER="${ACTIVE_PROVIDER:-ollama}"
 
+BUNDLED_OLLAMA=""
 case "$ACTIVE_PROVIDER" in
     ollama)
         echo -e "${GREEN}✓${NC} LLM provider configured: ollama (no API key required)"
+        ACTIVE_OLLAMA_MODEL="${OLLAMA_MODEL:-$(read_env_var "OLLAMA_MODEL" .env)}"
+        ACTIVE_OLLAMA_MODEL="${ACTIVE_OLLAMA_MODEL:-llama3.2:3b}"
         OLLAMA_CONFIG_URL="${OLLAMA_URL:-$(read_env_var "OLLAMA_URL" .env)}"
-        OLLAMA_CHECK_URL=$(ollama_host_check_url "${OLLAMA_CONFIG_URL:-http://localhost:11434}")
-        if curl -sf --max-time 3 "${OLLAMA_CHECK_URL}/api/tags" > /dev/null 2>&1; then
-            echo -e "${GREEN}✓${NC} Ollama reachable at ${OLLAMA_CHECK_URL}"
+        ACTIVE_PROFILES="${COMPOSE_PROFILES:-$(read_env_var "COMPOSE_PROFILES" .env)}"
+        if profiles_include_ollama "$ACTIVE_PROFILES"; then
+            BUNDLED_OLLAMA="1"
+            # Shell values override .env in Compose, so keep "ollama" in the profiles
+            export COMPOSE_PROFILES="$ACTIVE_PROFILES"
+            echo -e "${GREEN}✓${NC} Using the bundled Ollama container (model: ${ACTIVE_OLLAMA_MODEL})"
+            OLLAMA_URL_HOST=$(printf '%s' "${OLLAMA_CONFIG_URL%/}" | sed -E 's#^https?://##; s#[:/].*$##')
+            if [ "$OLLAMA_URL_HOST" != "ollama" ]; then
+                echo -e "${YELLOW}! Warning: OLLAMA_URL is '${OLLAMA_CONFIG_URL}', so the API will not use the bundled container.${NC}"
+                echo -e "  Set OLLAMA_URL=http://ollama:11434 in .env to use it."
+            fi
+            if command -v nvidia-smi > /dev/null 2>&1; then
+                echo -e "  NVIDIA GPU found. To let Ollama use it, add this line to .env and run ./setup.sh again:"
+                echo -e "    COMPOSE_FILE=docker-compose.yml:docker-compose.gpu.yml"
+                echo -e "  (needs the NVIDIA Container Toolkit; see docker-compose.gpu.yml)"
+            fi
         else
-            echo -e "${YELLOW}! Warning: Ollama is not reachable at ${OLLAMA_CHECK_URL}${NC}"
-            echo -e "  Make sure Ollama is running (ollama serve) and a model is pulled (e.g. ollama pull llama3.2:3b)"
+            OLLAMA_CHECK_URL=$(ollama_host_check_url "${OLLAMA_CONFIG_URL:-http://localhost:11434}")
+            if OLLAMA_TAGS=$(curl -sf --max-time 3 "${OLLAMA_CHECK_URL}/api/tags" 2> /dev/null); then
+                echo -e "${GREEN}✓${NC} Ollama reachable at ${OLLAMA_CHECK_URL}"
+                OLLAMA_CHECK_HOST=$(printf '%s' "$OLLAMA_CHECK_URL" | sed -E 's#^https?://##; s#^[^@/]*@##; s#[:/].*$##')
+                OLLAMA_CHECK_PORT=$(printf '%s' "$OLLAMA_CHECK_URL" | sed -E 's#^https?://##; s#^[^@/]*@##; s#/.*$##' | sed -nE 's#.*:([0-9]+)$#\1#p')
+                case "$OLLAMA_CHECK_HOST" in
+                    localhost|127.0.0.1)
+                        if [ -z "${LOOPBACK_WARNED:-}" ] && listens_only_on_loopback "${OLLAMA_CHECK_PORT:-11434}"; then
+                            warn_loopback_only "${OLLAMA_CHECK_PORT:-11434}"
+                        fi
+                        ;;
+                esac
+                WANTED_MODEL=$(ollama_model_with_tag "$ACTIVE_OLLAMA_MODEL")
+                if printf '%s' "$OLLAMA_TAGS" | tr -d '[:space:]' | grep -qiF "\"name\":\"${WANTED_MODEL}\""; then
+                    echo -e "${GREEN}✓${NC} Model ${ACTIVE_OLLAMA_MODEL} is installed"
+                else
+                    echo -e "${YELLOW}! Warning: the model ${ACTIVE_OLLAMA_MODEL} is not installed in Ollama yet.${NC}"
+                    echo -e "  Run: ollama pull ${ACTIVE_OLLAMA_MODEL}"
+                fi
+            else
+                echo -e "${YELLOW}! Warning: Ollama is not reachable at ${OLLAMA_CHECK_URL}${NC}"
+                echo -e "  Make sure Ollama is running (ollama serve) and the model is pulled (ollama pull ${ACTIVE_OLLAMA_MODEL})"
+                echo -e "  No Ollama installed? Use the bundled container: delete .env and run ./setup.sh again, choosing option 2."
+            fi
+            echo -e "  Note (Linux): Ollama must listen on 0.0.0.0 (OLLAMA_HOST=0.0.0.0) for Docker containers to reach it."
         fi
-        echo -e "  Note (Linux): Ollama must listen on 0.0.0.0 (OLLAMA_HOST=0.0.0.0) for Docker containers to reach it."
         ;;
     groq)
         ACTIVE_GROQ_KEY="${GROQ_API_KEY:-$(read_env_var "GROQ_API_KEY" .env)}"
@@ -208,7 +399,7 @@ case "$ACTIVE_PROVIDER" in
         echo -e "${GREEN}✓${NC} Groq API key configured"
         ;;
     *)
-        echo -e "${RED}✗ Unsupported LLM_PROVIDER '${ACTIVE_PROVIDER}'. Expected 'groq' or 'ollama'.${NC}"
+        echo -e "${RED}✗ Unsupported LLM_PROVIDER '${ACTIVE_PROVIDER}'. Expected 'ollama' or 'groq'.${NC}"
         exit 1
         ;;
 esac
@@ -300,6 +491,10 @@ if [ $ATTEMPTS -eq $MAX_ATTEMPTS ]; then
     exit 1
 fi
 
+if [ -n "$BUNDLED_OLLAMA" ]; then
+    ensure_bundled_model "$ACTIVE_OLLAMA_MODEL"
+fi
+
 echo ""
 echo -e "${GREEN}${BOLD}╔═══════════════════════════════════════════════════════════╗${NC}"
 echo -e "${GREEN}${BOLD}║                 🚀 Stratum is Ready!                      ║${NC}"
@@ -312,7 +507,11 @@ echo ""
 echo -e "${YELLOW}Commands:${NC}"
 echo -e "  docker compose logs -f        # View logs"
 echo -e "  docker compose down            # Stop all services"
-echo -e "  docker compose --profile demo up -d  # Start with log simulator"
+if [ -n "$BUNDLED_OLLAMA" ]; then
+    echo -e "  docker compose --profile ollama --profile demo up -d  # Start with log simulator"
+else
+    echo -e "  docker compose --profile demo up -d  # Start with log simulator"
+fi
 echo ""
 
 # Try to open browser

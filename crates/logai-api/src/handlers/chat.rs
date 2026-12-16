@@ -417,7 +417,7 @@ pub async fn chat_logs(
         .rag_engine
         .query_with_intent(&full_query, logs.clone(), intent_override)
         .await
-        .map_err(|e| ApiError::internal(e.to_string()))?;
+        .map_err(rag_error_response)?;
 
     info!(
         has_causal_chain = rag_response.causal_chain.is_some(),
@@ -469,6 +469,18 @@ pub async fn chat_logs(
         source_logs: response_logs,
         causal_chain: rag_response.causal_chain.map(CausalChainResponse::from),
     }))
+}
+
+/// A provider that is down or misconfigured gets HTTP 503 with the setup
+/// hint (for example "Run: ollama pull llama3.2:3b"); anything else stays 500.
+fn rag_error_response(e: logai_rag::RagError) -> (StatusCode, Json<ApiError>) {
+    match e.unavailable_message() {
+        Some(msg) => {
+            tracing::warn!(error = %msg, "LLM unavailable for chat");
+            ApiError::new(StatusCode::SERVICE_UNAVAILABLE, msg)
+        }
+        None => ApiError::internal(e.to_string()),
+    }
 }
 
 fn build_conversation_context(history: &[ChatMessage]) -> String {

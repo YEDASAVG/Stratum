@@ -10,12 +10,15 @@ use axum::{
 use clickhouse::Client as ClickHouseClient;
 use fastembed::{EmbeddingModel, InitOptions, TextEmbedding};
 use logai_core::parser::{ApacheParser, NginxParser, ParserRegistry, ProxmoxParser, SyslogParser};
-use logai_rag::{JevClient, RagConfig, RagEngine, Reranker};
+use logai_rag::{
+    JevClient, LlmProvider, OllamaClient, OllamaStatus, RagConfig, RagEngine, Reranker,
+};
 use qdrant_client::Qdrant;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 use tower_http::cors::{Any, CorsLayer};
-use tracing::info;
+use tracing::{info, warn};
 
 use handlers::*;
 use middleware::require_api_key;
@@ -28,6 +31,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     //logging setup
     tracing_subscriber::fmt::init();
+
+    // Read the LLM settings first so the Ollama check below runs while the
+    // rest of startup (NATS, embedding model) is still going.
+    let rag_config = RagConfig::from_env();
+    if LlmProvider::defaulted_despite_groq_key(
+        std::env::var("LLM_PROVIDER").ok().as_deref(),
+        std::env::var("GROQ_API_KEY").ok().as_deref(),
+    ) {
+        warn!(
+            "LLM_PROVIDER is not set, so Stratum uses Ollama, the default since this release. \
+             A GROQ_API_KEY is configured: to keep using Groq, set LLM_PROVIDER=groq in .env \
+             and restart."
+        );
+    }
+    if rag_config.provider == LlmProvider::Ollama {
+        let client = OllamaClient::new(&rag_config.ollama_url, &rag_config.ollama_model);
+        tokio::spawn(check_ollama_at_startup(client));
+    }
 
     // Read infrastructure URLs from environment
     let nats_url = std::env::var("NATS_URL").unwrap_or_else(|_| "localhost:4222".to_string());
@@ -67,11 +88,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     parser_registry.register(Box::new(ProxmoxParser::new()));
     info!("Parsers registered: apache, nginx, syslog, proxmox");
 
-    // Setup RAG engine (configurable via LOGAI_GROQ_MODEL env var)
-    let rag_config = RagConfig::from_env();
+    // Setup RAG engine (LLM_PROVIDER picks ollama, the default, or groq)
     info!(
-        model = %rag_config.groq_model,
-        "Setting up RAG engine with Groq..."
+        provider = rag_config.provider.as_str(),
+        model = %rag_config.active_model(),
+        "Setting up RAG engine..."
     );
     let rag_engine = RagEngine::new(rag_config);
     let reranker = Reranker::new();
@@ -148,4 +169,33 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     axum::serve(listener, app).await?;
 
     Ok(())
+}
+
+/// A quick look at Ollama so a missing server or model shows up in the logs
+/// right away, not on the first chat. Runs in the background and never fails
+/// startup. If Ollama is not reachable yet (the bundled container can start
+/// a few seconds after the API) it tries again for about 30 seconds, then
+/// logs the hint once.
+async fn check_ollama_at_startup(client: OllamaClient) {
+    const ATTEMPTS: u32 = 6;
+    let mut status = client.check_model(Duration::from_secs(3)).await;
+    for _ in 1..ATTEMPTS {
+        if !matches!(status, OllamaStatus::Unreachable { .. }) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        status = client.check_model(Duration::from_secs(3)).await;
+    }
+    match status {
+        OllamaStatus::Ready => {
+            info!(url = %client.display_url(), "Ollama is reachable and the model is installed");
+        }
+        status => {
+            if let Some(msg) = status.message() {
+                warn!(
+                    "{msg} The API keeps running; chat will answer with HTTP 503 until this is fixed."
+                );
+            }
+        }
+    }
 }
