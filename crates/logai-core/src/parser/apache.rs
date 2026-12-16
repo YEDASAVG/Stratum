@@ -10,6 +10,12 @@ pub struct ApacheParser {
     error_pattern: Regex,
 }
 
+impl Default for ApacheParser {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ApacheParser {
     pub fn new() -> Self {
         Self {
@@ -37,7 +43,7 @@ impl LogParser for ApacheParser {
 
             Ok(RawLogEntry {
                 message: message.to_string(),
-                timestamp: timestamp,
+                timestamp,
                 service: Some("apache".to_string()),
                 level,
                 trace_id: None,

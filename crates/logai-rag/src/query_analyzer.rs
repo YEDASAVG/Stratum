@@ -7,18 +7,13 @@ use serde_json::{json, Value};
 
 use crate::jev_client::JevClient;
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub enum QueryIntent {
-    Search,  // "show me errors" → normal semantic search + RAG
+    #[default]
+    Search, // "show me errors" → normal semantic search + RAG
     Causal,  // "why did X crash" → backward causal chain analysis
     Summary, // "summarize yesterday" → aggregate overview
     Trace,   // "trace request abc123" → distributed trace view
-}
-
-impl Default for QueryIntent {
-    fn default() -> Self {
-        QueryIntent::Search
-    }
 }
 
 /// Which path produced the classification.

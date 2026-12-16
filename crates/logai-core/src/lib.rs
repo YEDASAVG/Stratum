@@ -12,7 +12,6 @@ use uuid::Uuid;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-
 pub enum LogLevel {
     Trace,
     Debug,
@@ -24,14 +23,15 @@ pub enum LogLevel {
 
 impl LogLevel {
     /// Parse log level from string (case-insensitive)
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> Option<Self> {
         match s.to_lowercase().as_str() {
             "trace" => Some(Self::Trace),
             "debug" => Some(Self::Debug),
-            "info" => Some(Self::Info),
+            "info" | "notice" => Some(Self::Info),
             "warn" | "warning" => Some(Self::Warn),
             "error" | "err" => Some(Self::Error),
-            "fatal" | "critical" | "crit" => Some(Self::Fatal),
+            "fatal" | "critical" | "crit" | "alert" | "emerg" | "emergency" => Some(Self::Fatal),
             _ => None,
         }
     }
@@ -123,7 +123,6 @@ impl LogEntry {
 // categorized error types for better anaylsis
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-
 pub enum ErrorCategory {
     OutOfMemory,     // out of memory heap exahuastion
     Timeout,         // connection, request timeout

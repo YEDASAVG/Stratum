@@ -11,6 +11,12 @@ pub struct NginxParser {
     access_pattern: Regex, // Nginx access log (combined): IP - - [timestamp] "method path" status size
 }
 
+impl Default for NginxParser {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl NginxParser {
     pub fn new() -> Self {
         Self {

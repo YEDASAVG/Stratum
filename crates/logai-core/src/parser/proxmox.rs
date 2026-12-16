@@ -16,6 +16,12 @@ pub struct ProxmoxParser {
     simple_pattern: Regex,
 }
 
+impl Default for ProxmoxParser {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ProxmoxParser {
     pub fn new() -> Self {
         Self {

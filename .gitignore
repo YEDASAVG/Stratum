@@ -30,3 +30,6 @@ Thumbs.db
 
 # Local compose overrides (machine-specific port remaps, etc.)
 docker-compose.override.yml
+
+# Test fixtures are small, synthetic and meant to be committed
+!crates/*/tests/fixtures/*.log

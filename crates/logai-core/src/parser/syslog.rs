@@ -14,6 +14,12 @@ pub struct SyslogParser {
     simple_pattern: Regex,
 }
 
+impl Default for SyslogParser {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl SyslogParser {
     pub fn new() -> Self {
         Self {

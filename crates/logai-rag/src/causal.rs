@@ -188,7 +188,7 @@ impl CausalChainAnalyzer {
         tracing::info!(error_count = error_count, "Error events found");
 
         // Sort by timestamp descending (newest first)
-        events.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
+        events.sort_by_key(|e| std::cmp::Reverse(e.timestamp));
 
         // Step 1: Find the effect (most severe recent error)
         let effect = self.find_effect(&events)?;
@@ -258,10 +258,10 @@ impl CausalChainAnalyzer {
             for candidate in candidates {
                 match self.score_causality(&current_effect, candidate).await {
                     Ok((score, explanation)) => {
-                        if score >= self.min_confidence {
-                            if best_cause.is_none() || score > best_cause.as_ref().unwrap().1 {
-                                best_cause = Some((candidate.clone(), score, explanation));
-                            }
+                        if score >= self.min_confidence
+                            && (best_cause.is_none() || score > best_cause.as_ref().unwrap().1)
+                        {
+                            best_cause = Some((candidate.clone(), score, explanation));
                         }
                     }
                     Err(_) => continue,

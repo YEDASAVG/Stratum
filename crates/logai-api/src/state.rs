@@ -53,12 +53,11 @@ impl AppState {
     /// Cached for five minutes. Empty on failure, which leaves service
     /// extraction to the regex.
     pub async fn known_services(&self) -> Vec<String> {
-        if let Ok(cache) = self.service_cache.read() {
-            if let Some(at) = cache.refreshed_at {
-                if at.elapsed() < Self::SERVICE_CACHE_TTL {
-                    return cache.services.clone();
-                }
-            }
+        if let Ok(cache) = self.service_cache.read()
+            && let Some(at) = cache.refreshed_at
+            && at.elapsed() < Self::SERVICE_CACHE_TTL
+        {
+            return cache.services.clone();
         }
 
         let services = match self

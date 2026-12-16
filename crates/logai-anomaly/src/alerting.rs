@@ -43,6 +43,12 @@ pub struct AlertEngine {
     cooldowns: HashMap<String, u64>,
 }
 
+impl Default for AlertEngine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl AlertEngine {
     // create new alert engine
     pub fn new() -> Self {

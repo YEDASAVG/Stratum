@@ -269,7 +269,8 @@ pub async fn chat_logs(
         }
 
         // For CAUSAL queries: augment with time-window retrieval
-        let final_logs = if is_causal_query {
+
+        if is_causal_query {
             info!("Causal query detected - fetching temporal context");
 
             // Find the most recent ERROR from semantic search results
@@ -384,9 +385,7 @@ pub async fn chat_logs(
                 .map(|r| r.message)
                 .take(max_context_logs)
                 .collect()
-        };
-
-        final_logs
+        }
     };
 
     let context_logs = logs.len();
@@ -568,21 +567,21 @@ async fn classify_turn(
                 let off_topic =
                     matches!(response.noul("about_logs"), Ok(p) if p < 0.2) && !has_log_context;
 
-                if let Ok((choice, confidence)) = response.choice("continues_topic") {
-                    if confidence >= 0.6 {
-                        let intent = match choice {
-                            "follow_up" => Some(QueryIntent::FollowUp),
-                            "new_search" => Some(QueryIntent::NewSearch),
-                            _ => None,
+                if let Ok((choice, confidence)) = response.choice("continues_topic")
+                    && confidence >= 0.6
+                {
+                    let intent = match choice {
+                        "follow_up" => Some(QueryIntent::FollowUp),
+                        "new_search" => Some(QueryIntent::NewSearch),
+                        _ => None,
+                    };
+                    if let Some(intent) = intent {
+                        return TurnClassification {
+                            off_topic,
+                            intent,
+                            confidence,
+                            classified_by: "jev",
                         };
-                        if let Some(intent) = intent {
-                            return TurnClassification {
-                                off_topic,
-                                intent,
-                                confidence,
-                                classified_by: "jev",
-                            };
-                        }
                     }
                 }
 
@@ -734,19 +733,18 @@ fn find_effect_timestamp(logs_with_scores: &[(String, f32)]) -> Option<DateTime<
             };
 
             // Only consider ERROR or higher
-            if severity >= 4 {
-                if let Some(ts_str) = parsed.get("timestamp").and_then(|v| v.as_str()) {
-                    if let Ok(ts) = DateTime::parse_from_rfc3339(ts_str) {
-                        let ts_utc = ts.with_timezone(&Utc);
-                        // Pick the most severe, or if same severity, the most recent
-                        if severity > best_severity
-                            || (severity == best_severity
-                                && best_timestamp.map_or(true, |best| ts_utc > best))
-                        {
-                            best_severity = severity;
-                            best_timestamp = Some(ts_utc);
-                        }
-                    }
+            if severity >= 4
+                && let Some(ts_str) = parsed.get("timestamp").and_then(|v| v.as_str())
+                && let Ok(ts) = DateTime::parse_from_rfc3339(ts_str)
+            {
+                let ts_utc = ts.with_timezone(&Utc);
+                // Pick the most severe, or if same severity, the most recent
+                if severity > best_severity
+                    || (severity == best_severity
+                        && best_timestamp.is_none_or(|best| ts_utc > best))
+                {
+                    best_severity = severity;
+                    best_timestamp = Some(ts_utc);
                 }
             }
         }

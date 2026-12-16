@@ -361,7 +361,7 @@ async fn main() {
 
     // Calculate batches needed
     let total_batches = if args.total > 0 {
-        (args.total as usize + args.batch - 1) / args.batch
+        (args.total as usize).div_ceil(args.batch)
     } else {
         usize::MAX
     };

@@ -90,8 +90,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// Setuping the qdrant collection like creating a table
-
+/// Set up the Qdrant collection (like creating a table)
 async fn setup_qdrant_collection(qdrant: &Qdrant) -> Result<(), Box<dyn std::error::Error>> {
     // check if collection already exists or not
     let collection = qdrant.list_collections().await?;
@@ -116,7 +115,6 @@ async fn setup_qdrant_collection(qdrant: &Qdrant) -> Result<(), Box<dyn std::err
 }
 
 /// Generate embedding for a log and store in Qdrant
-
 async fn embed_and_store(
     model: &mut TextEmbedding,
     qdrant: &Qdrant,

@@ -279,7 +279,7 @@ fn update_state(scenario: &Scenario, state: &mut SimulatorState) {
                 state.error_rate = 10;
             } else if state.tick < 20 {
                 state.phase = 1; // DB slowing
-                state.base_latency = 200 + (state.tick * 50) as u64;
+                state.base_latency = 200 + (state.tick * 50);
             } else if state.tick < 30 {
                 state.phase = 2; // Payment failing
                 state.error_rate = 50;
@@ -289,7 +289,7 @@ fn update_state(scenario: &Scenario, state: &mut SimulatorState) {
             }
         }
         Scenario::DatabaseSlow => {
-            state.base_latency = 50 + (state.tick * 100) as u64;
+            state.base_latency = 50 + (state.tick * 100);
             if state.base_latency > 5000 {
                 state.error_rate = 60;
             }
@@ -697,7 +697,7 @@ fn generate_auth_attack_flow(
     );
 
     // Rate limit warning
-    if state.tick % 5 == 0 {
+    if state.tick.is_multiple_of(5) {
         logs.push(
             LogEntry::new(
                 format!(
@@ -714,7 +714,7 @@ fn generate_auth_attack_flow(
     }
 
     // Block after many attempts
-    if state.tick % 10 == 0 {
+    if state.tick.is_multiple_of(10) {
         logs.push(
             LogEntry::new(
                 format!(

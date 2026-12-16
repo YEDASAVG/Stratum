@@ -23,7 +23,6 @@ const QUERIES: &[&str] = &[
 
 fn bench_query_analysis(c: &mut Criterion) {
     // Import at runtime to avoid compilation issues
-    use std::process::Command;
 
     // Since logai-rag has complex dependencies, we'll benchmark query patterns
     // For actual QueryAnalyzer benchmarks, run via the API

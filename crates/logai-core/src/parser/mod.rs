@@ -40,6 +40,12 @@ pub struct ParserRegistry {
     parsers: HashMap<String, Box<dyn LogParser>>,
 }
 
+impl Default for ParserRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ParserRegistry {
     pub fn new() -> Self {
         Self {

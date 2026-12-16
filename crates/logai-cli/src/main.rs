@@ -416,7 +416,7 @@ async fn ingest_file(
     let reader = BufReader::new(file);
     let lines: Vec<String> = reader
         .lines()
-        .filter_map(|l| l.ok())
+        .map_while(Result::ok)
         .filter(|l| !l.trim().is_empty())
         .collect();
 
@@ -1330,11 +1330,9 @@ fn print_wrapped(text: &str, width: usize) {
             // Word wrap
             let mut current_line = String::new();
             for word in line.split_whitespace() {
-                if current_line.len() + word.len() + 1 > width {
-                    if !current_line.is_empty() {
-                        println!("  {}", current_line);
-                        current_line.clear();
-                    }
+                if current_line.len() + word.len() + 1 > width && !current_line.is_empty() {
+                    println!("  {}", current_line);
+                    current_line.clear();
                 }
                 if !current_line.is_empty() {
                     current_line.push(' ');

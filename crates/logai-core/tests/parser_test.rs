@@ -38,17 +38,22 @@ fn test_apache_parser_fallback() {
 }
 
 #[test]
-fn test_loghub_apache_logs() {
+fn test_apache_error_log_file() {
     use std::fs::File;
     use std::io::{BufRead, BufReader};
 
     let parser = ApacheParser::new();
 
-    // read first 100 lines from LogHub
-    let file = File::open("../../sample-data/Apache.log").expect("Loghub file not found");
+    // 100 synthetic lines in the Apache error log format, shipped with the repo
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/apache_error.log"
+    );
+    let file = File::open(path).expect("fixture file not found");
     let reader = BufReader::new(file);
 
     let mut success = 0;
+    let mut with_timestamp = 0;
     let mut failed = 0;
     let mut errors = 0;
     let mut notices = 0;
@@ -59,6 +64,7 @@ fn test_loghub_apache_logs() {
             Ok(entry) => {
                 success += 1;
                 if entry.timestamp.is_some() {
+                    with_timestamp += 1;
                     // count by level
                     match entry.level {
                         Some(logai_core::LogLevel::Error) => errors += 1,
@@ -73,13 +79,20 @@ fn test_loghub_apache_logs() {
             }
         }
     }
-    println!("\n=== Loghub Apache Test Results ===");
+    println!("\n=== Apache Error Log Test Results ===");
     println!("Total parsed: {}", success);
     println!("Failed: {}", failed);
     println!("Errors found: {}", errors);
     println!("Notices found: {}", notices);
 
     assert!(success > 90, "At least 90% should parse");
+    // the parser falls back to Ok for unknown lines, so also check real parsing
+    assert!(
+        with_timestamp > 90,
+        "At least 90% should have a parsed timestamp"
+    );
+    assert!(errors > 0, "error lines should map to Error");
+    assert!(notices > 0, "notice lines should map to Info");
 }
 
 // ============ NGINX PARSER TESTS ============

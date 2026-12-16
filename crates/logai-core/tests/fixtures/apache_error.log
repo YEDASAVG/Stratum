@@ -1,0 +1,100 @@
+[Mon Mar 02 04:47:44 2026] [notice] jk2_init() Found child 7468 in scoreboard slot 11
+[Mon Mar 02 04:48:19 2026] [notice] workerEnv.init() ok /etc/httpd/conf/workers2.properties
+[Mon Mar 02 04:48:47 2026] [notice] jk2_init() Found child 2486 in scoreboard slot 9
+[Mon Mar 02 04:49:24 2026] [notice] jk2_init() Found child 2013 in scoreboard slot 10
+[Mon Mar 02 04:49:28 2026] [warn] child process 3181 still did not exit, sending a SIGTERM
+[Mon Mar 02 04:50:03 2026] [notice] Apache/2.4.58 (Unix) configured -- resuming normal operations
+[Mon Mar 02 04:50:16 2026] [notice] workerEnv.init() ok /etc/httpd/conf/workers2.properties
+[Mon Mar 02 04:50:51 2026] [notice] Apache/2.4.58 (Unix) configured -- resuming normal operations
+[Mon Mar 02 04:51:11 2026] [notice] jk2_init() Found child 4999 in scoreboard slot 2
+[Mon Mar 02 04:51:45 2026] [error] [client 10.0.9.251] Directory index forbidden by rule: /var/www/html/
+[Mon Mar 02 04:51:50 2026] [notice] caught SIGTERM, shutting down
+[Mon Mar 02 04:52:22 2026] [notice] workerEnv.init() ok /etc/httpd/conf/workers2.properties
+[Mon Mar 02 04:52:54 2026] [error] proxy: error reading status line from remote server 127.0.0.1:8080
+[Mon Mar 02 04:52:59 2026] [notice] Apache/2.4.58 (Unix) configured -- resuming normal operations
+[Mon Mar 02 04:53:22 2026] [notice] caught SIGTERM, shutting down
+[Mon Mar 02 04:53:54 2026] [notice] Apache/2.4.58 (Unix) configured -- resuming normal operations
+[Mon Mar 02 04:54:20 2026] [warn] child process 2320 still did not exit, sending a SIGTERM
+[Mon Mar 02 04:54:56 2026] [notice] jk2_init() Found child 8053 in scoreboard slot 9
+[Mon Mar 02 04:55:23 2026] [warn] child process 4780 still did not exit, sending a SIGTERM
+[Mon Mar 02 04:55:33 2026] [notice] jk2_init() Found child 1197 in scoreboard slot 8
+[Mon Mar 02 04:55:50 2026] [notice] jk2_init() Found child 7864 in scoreboard slot 9
+[Mon Mar 02 04:56:27 2026] [notice] jk2_init() Found child 9445 in scoreboard slot 10
+[Mon Mar 02 04:57:03 2026] [notice] caught SIGTERM, shutting down
+[Mon Mar 02 04:57:29 2026] [notice] workerEnv.init() ok /etc/httpd/conf/workers2.properties
+[Mon Mar 02 04:57:51 2026] [error] mod_jk child workerEnv in error state 10
+[Mon Mar 02 04:57:58 2026] [warn] child process 2152 still did not exit, sending a SIGTERM
+[Mon Mar 02 04:58:08 2026] [error] [client 10.0.1.30] Directory index forbidden by rule: /var/www/html/
+[Mon Mar 02 04:58:40 2026] [warn] child process 8870 still did not exit, sending a SIGTERM
+[Mon Mar 02 04:58:50 2026] [notice] Apache/2.4.58 (Unix) configured -- resuming normal operations
+[Mon Mar 02 04:58:52 2026] [notice] Apache/2.4.58 (Unix) configured -- resuming normal operations
+[Mon Mar 02 04:58:54 2026] [error] [client 10.0.4.133] Directory index forbidden by rule: /var/www/html/
+[Mon Mar 02 04:59:18 2026] [warn] child process 4650 still did not exit, sending a SIGTERM
+[Mon Mar 02 04:59:51 2026] [notice] jk2_init() Found child 4197 in scoreboard slot 4
+[Mon Mar 02 05:00:06 2026] [notice] caught SIGTERM, shutting down
+[Mon Mar 02 05:00:08 2026] [error] proxy: error reading status line from remote server 127.0.0.1:8080
+[Mon Mar 02 05:00:31 2026] [notice] Apache/2.4.58 (Unix) configured -- resuming normal operations
+[Mon Mar 02 05:00:46 2026] [error] [client 10.0.9.253] Directory index forbidden by rule: /var/www/html/
+[Mon Mar 02 05:01:26 2026] [error] proxy: error reading status line from remote server 127.0.0.1:8080
+[Mon Mar 02 05:01:34 2026] [warn] child process 8832 still did not exit, sending a SIGTERM
+[Mon Mar 02 05:01:56 2026] [notice] caught SIGTERM, shutting down
+[Mon Mar 02 05:02:07 2026] [notice] jk2_init() Found child 1451 in scoreboard slot 3
+[Mon Mar 02 05:02:37 2026] [error] [client 10.0.5.40] File does not exist: /var/www/html/favicon.ico
+[Mon Mar 02 05:03:13 2026] [error] mod_jk child workerEnv in error state 12
+[Mon Mar 02 05:03:22 2026] [notice] jk2_init() Found child 4457 in scoreboard slot 1
+[Mon Mar 02 05:03:41 2026] [error] [client 10.0.6.214] Directory index forbidden by rule: /var/www/html/
+[Mon Mar 02 05:03:50 2026] [notice] Apache/2.4.58 (Unix) configured -- resuming normal operations
+[Mon Mar 02 05:04:24 2026] [notice] jk2_init() Found child 9713 in scoreboard slot 3
+[Mon Mar 02 05:04:26 2026] [error] [client 10.0.2.37] File does not exist: /var/www/html/favicon.ico
+[Mon Mar 02 05:04:57 2026] [error] mod_jk child workerEnv in error state 6
+[Mon Mar 02 05:05:33 2026] [error] mod_jk child workerEnv in error state 4
+[Mon Mar 02 05:05:36 2026] [error] proxy: error reading status line from remote server 127.0.0.1:8080
+[Mon Mar 02 05:06:16 2026] [warn] child process 5541 still did not exit, sending a SIGTERM
+[Mon Mar 02 05:06:47 2026] [error] [client 10.0.8.229] File does not exist: /var/www/html/favicon.ico
+[Mon Mar 02 05:07:00 2026] [error] [client 10.0.6.114] File does not exist: /var/www/html/favicon.ico
+[Mon Mar 02 05:07:21 2026] [notice] jk2_init() Found child 8017 in scoreboard slot 2
+[Mon Mar 02 05:07:41 2026] [error] [client 10.0.4.227] File does not exist: /var/www/html/favicon.ico
+[Mon Mar 02 05:07:50 2026] [warn] child process 2542 still did not exit, sending a SIGTERM
+[Mon Mar 02 05:08:05 2026] [notice] caught SIGTERM, shutting down
+[Mon Mar 02 05:08:18 2026] [notice] workerEnv.init() ok /etc/httpd/conf/workers2.properties
+[Mon Mar 02 05:08:48 2026] [notice] workerEnv.init() ok /etc/httpd/conf/workers2.properties
+[Mon Mar 02 05:09:07 2026] [error] mod_jk child workerEnv in error state 4
+[Mon Mar 02 05:09:24 2026] [notice] jk2_init() Found child 5430 in scoreboard slot 3
+[Mon Mar 02 05:09:41 2026] [notice] caught SIGTERM, shutting down
+[Mon Mar 02 05:09:53 2026] [notice] workerEnv.init() ok /etc/httpd/conf/workers2.properties
+[Mon Mar 02 05:10:10 2026] [notice] jk2_init() Found child 2091 in scoreboard slot 5
+[Mon Mar 02 05:10:11 2026] [notice] caught SIGTERM, shutting down
+[Mon Mar 02 05:10:45 2026] [error] mod_jk child workerEnv in error state 5
+[Mon Mar 02 05:10:58 2026] [warn] child process 9701 still did not exit, sending a SIGTERM
+[Mon Mar 02 05:11:31 2026] [error] [client 10.0.4.10] Directory index forbidden by rule: /var/www/html/
+[Mon Mar 02 05:11:32 2026] [notice] jk2_init() Found child 9425 in scoreboard slot 8
+[Mon Mar 02 05:12:01 2026] [notice] caught SIGTERM, shutting down
+[Mon Mar 02 05:12:34 2026] [notice] jk2_init() Found child 4761 in scoreboard slot 6
+[Mon Mar 02 05:12:43 2026] [notice] Apache/2.4.58 (Unix) configured -- resuming normal operations
+[Mon Mar 02 05:13:00 2026] [notice] workerEnv.init() ok /etc/httpd/conf/workers2.properties
+[Mon Mar 02 05:13:33 2026] [error] [client 10.0.4.12] Directory index forbidden by rule: /var/www/html/
+[Mon Mar 02 05:14:03 2026] [notice] Apache/2.4.58 (Unix) configured -- resuming normal operations
+[Mon Mar 02 05:14:25 2026] [warn] child process 5005 still did not exit, sending a SIGTERM
+[Mon Mar 02 05:14:48 2026] [notice] Apache/2.4.58 (Unix) configured -- resuming normal operations
+[Mon Mar 02 05:15:21 2026] [error] [client 10.0.1.68] File does not exist: /var/www/html/favicon.ico
+[Mon Mar 02 05:15:27 2026] [notice] workerEnv.init() ok /etc/httpd/conf/workers2.properties
+[Mon Mar 02 05:15:42 2026] [notice] jk2_init() Found child 7381 in scoreboard slot 6
+[Mon Mar 02 05:16:01 2026] [error] [client 10.0.8.161] File does not exist: /var/www/html/favicon.ico
+[Mon Mar 02 05:16:29 2026] [error] [client 10.0.9.214] File does not exist: /var/www/html/favicon.ico
+[Mon Mar 02 05:16:31 2026] [error] [client 10.0.0.35] File does not exist: /var/www/html/favicon.ico
+[Mon Mar 02 05:16:55 2026] [warn] child process 8395 still did not exit, sending a SIGTERM
+[Mon Mar 02 05:16:57 2026] [error] [client 10.0.0.117] File does not exist: /var/www/html/favicon.ico
+[Mon Mar 02 05:17:02 2026] [error] mod_jk child workerEnv in error state 2
+[Mon Mar 02 05:17:07 2026] [error] [client 10.0.7.127] File does not exist: /var/www/html/favicon.ico
+[Mon Mar 02 05:17:32 2026] [notice] Apache/2.4.58 (Unix) configured -- resuming normal operations
+[Mon Mar 02 05:18:11 2026] [notice] Apache/2.4.58 (Unix) configured -- resuming normal operations
+[Mon Mar 02 05:18:12 2026] [error] proxy: error reading status line from remote server 127.0.0.1:8080
+[Mon Mar 02 05:18:26 2026] [error] [client 10.0.7.120] Directory index forbidden by rule: /var/www/html/
+[Mon Mar 02 05:18:56 2026] [error] [client 10.0.7.5] File does not exist: /var/www/html/favicon.ico
+[Mon Mar 02 05:19:15 2026] [error] proxy: error reading status line from remote server 127.0.0.1:8080
+[Mon Mar 02 05:19:29 2026] [notice] workerEnv.init() ok /etc/httpd/conf/workers2.properties
+[Mon Mar 02 05:19:53 2026] [notice] Apache/2.4.58 (Unix) configured -- resuming normal operations
+[Mon Mar 02 05:20:25 2026] [error] proxy: error reading status line from remote server 127.0.0.1:8080
+[Mon Mar 02 05:20:57 2026] [error] proxy: error reading status line from remote server 127.0.0.1:8080
+[Mon Mar 02 05:21:20 2026] [notice] workerEnv.init() ok /etc/httpd/conf/workers2.properties
+[Mon Mar 02 05:21:42 2026] [error] mod_jk child workerEnv in error state 12
