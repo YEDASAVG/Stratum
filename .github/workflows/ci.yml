@@ -34,6 +34,8 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Test
         run: cargo test --workspace
+      - name: Build without the Full backends (as Stratum Lite uses them)
+        run: cargo build -p logai-api -p logai-anomaly --no-default-features
 
   dashboard:
     name: Dashboard (lint, build)
@@ -76,5 +78,59 @@ jobs:
           done
           if [ -e out/api ]; then
             echo "::error::out/api must not exist in the static export"
+            exit 1
+          fi
+
+  store-conformance:
+    name: Store conformance (ClickHouse, Qdrant)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      clickhouse:
+        image: clickhouse/clickhouse-server:24.1
+        env:
+          CLICKHOUSE_USER: default
+          CLICKHOUSE_PASSWORD: ""
+        ports:
+          - 8123:8123
+        options: >-
+          --ulimit nofile=262144:262144
+      qdrant:
+        image: qdrant/qdrant:v1.15.0
+        ports:
+          - 6333:6333
+          - 6334:6334
+    env:
+      STRATUM_TEST_CLICKHOUSE_URL: http://localhost:8123
+      STRATUM_TEST_QDRANT_URL: http://localhost:6334
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install system packages
+        run: sudo apt-get update && sudo apt-get install -y pkg-config libssl-dev cmake clang protobuf-compiler
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build tests
+        run: cargo test -p logai-store-full --no-run
+      - name: Wait for ClickHouse and Qdrant
+        run: |
+          for i in $(seq 1 60); do
+            if curl -fsS http://localhost:8123/ping >/dev/null && curl -fsS http://localhost:6333/readyz >/dev/null; then
+              echo "services ready"; exit 0
+            fi
+            sleep 2
+          done
+          echo "ClickHouse or Qdrant did not start" >&2
+          exit 1
+      - name: Conformance suites and v0.2.0 data checks
+        # Without the URLs every case would print "skipped" and pass, so
+        # fail if any case was skipped. An explicit `shell: bash` runs with
+        # -eo pipefail, so a failing cargo test fails the step despite tee
+        # (the default shell has no pipefail).
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test -p logai-store-full --tests -- --nocapture 2>&1 | tee test-output.txt
+          if grep -q "skipped" test-output.txt; then
+            echo "some cases were skipped: the test services were not used" >&2
             exit 1
           fi

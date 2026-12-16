@@ -1,15 +1,13 @@
-use clickhouse::Client as ClickHouseClient;
-use fastembed::TextEmbedding;
+use logai_core::LogSink;
 use logai_core::parser::ParserRegistry;
+use logai_embed::Embedder;
 use logai_rag::{JevClient, RagEngine, Reranker};
-use qdrant_client::Qdrant;
+use logai_store::{LogStore, VectorStore};
 use std::collections::HashMap;
-use std::sync::{Mutex, RwLock};
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use crate::models::ChatMessage;
-
-pub const COLLECTION_NAME: &str = "log_embeddings";
 
 #[derive(Clone, Debug)]
 pub struct ChatSession {
@@ -25,11 +23,31 @@ pub enum QueryIntent {
     FollowUp,
 }
 
+/// Which runtime serves the API. Reported by `/api/stats` as `mode`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeploymentMode {
+    /// `logai-api` + `logai-worker` + `anomaly-runner` on ClickHouse, Qdrant and NATS.
+    Full,
+    /// `stratum serve`: one process on SQLite.
+    Lite,
+}
+
+impl DeploymentMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            DeploymentMode::Full => "full",
+            DeploymentMode::Lite => "lite",
+        }
+    }
+}
+
 pub struct AppState {
-    pub nats: async_nats::Client,
-    pub qdrant: Qdrant,
-    pub clickhouse: ClickHouseClient,
-    pub model: Mutex<TextEmbedding>,
+    pub mode: DeploymentMode,
+    /// Where accepted logs go: NATS in Full, the in-process queue in Lite.
+    pub sink: Arc<dyn LogSink>,
+    pub logs: Arc<dyn LogStore>,
+    pub vectors: Arc<dyn VectorStore>,
+    pub embedder: Arc<Embedder>,
     pub parser_registry: ParserRegistry,
     pub rag_engine: RagEngine,
     pub reranker: Reranker,
@@ -50,6 +68,31 @@ pub struct ServiceCache {
 impl AppState {
     const SERVICE_CACHE_TTL: Duration = Duration::from_secs(300);
 
+    /// State with the default parsers, a fresh reranker and no sessions.
+    pub fn new(
+        mode: DeploymentMode,
+        logs: Arc<dyn LogStore>,
+        vectors: Arc<dyn VectorStore>,
+        sink: Arc<dyn LogSink>,
+        embedder: Arc<Embedder>,
+        rag_engine: RagEngine,
+        jev: Option<JevClient>,
+    ) -> Self {
+        Self {
+            mode,
+            sink,
+            logs,
+            vectors,
+            embedder,
+            parser_registry: crate::default_parser_registry(),
+            rag_engine,
+            reranker: Reranker::new(),
+            jev,
+            sessions: RwLock::new(HashMap::new()),
+            service_cache: RwLock::new(ServiceCache::default()),
+        }
+    }
+
     /// Cached for five minutes. Empty on failure, which leaves service
     /// extraction to the regex.
     pub async fn known_services(&self) -> Vec<String> {
@@ -60,12 +103,7 @@ impl AppState {
             return cache.services.clone();
         }
 
-        let services = match self
-            .clickhouse
-            .query("SELECT DISTINCT service FROM logs")
-            .fetch_all::<String>()
-            .await
-        {
+        let services = match self.logs.services().await {
             Ok(rows) => rows,
             Err(e) => {
                 tracing::warn!(error = %e, "Failed to refresh service list");

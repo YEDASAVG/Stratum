@@ -3,8 +3,28 @@ name = "logai-api"
 version = "0.2.0"
 edition = "2024"
 
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "logai-api"
+path = "src/main.rs"
+required-features = ["full"]
+
+[features]
+default = ["full"]
+# Full mode: the logai-api binary, NatsSink and the ClickHouse + Qdrant
+# stores. Stratum Lite uses the library with default-features = false, so
+# its binary does not link the Full clients.
+full = ["dep:async-nats", "dep:logai-store-full"]
+
 [dependencies]
 logai-core = { path = "../logai-core" } # core type which we made
+
+# Storage and embedding interfaces
+logai-store = { path = "../logai-store" }
+logai-embed = { path = "../logai-embed" }
+async-trait = "0.1"
 
 #HTTP server
 axum = "0.8" # web framework liek express
@@ -19,17 +39,11 @@ serde_json = "1.0"
 tracing = "0.1"
 tracing-subscriber = "0.3"
 
-#NATS- client
-async-nats = "0.46.0"
+#NATS client (NatsSink, Full only)
+async-nats = { version = "0.46.0", optional = true }
 
-#embedding generation (local, no API key needed)
-fastembed = "5"
-
-#Qdrant vector database client
-qdrant-client = "1.13"
-
-#ClickHouse client
-clickhouse = { version = "0.14", features = ["lz4"] }
+#ClickHouse and Qdrant stores (Full only)
+logai-store-full = { path = "../logai-store-full", optional = true }
 
 #RAG engine
 logai-rag = { path = "../logai-rag" }
@@ -39,3 +53,14 @@ dotenvy = "0.15"
 
 #Time handling
 chrono = "0.4"
+
+#Constant-time API key comparison
+subtle = "2"
+
+[dev-dependencies]
+logai-store = { path = "../logai-store", features = ["test-util"] }
+logai-embed = { path = "../logai-embed", features = ["test-util"] }
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"
+futures-util = "0.3"
+uuid = { version = "1", features = ["v4"] }

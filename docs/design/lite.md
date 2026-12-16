@@ -634,6 +634,19 @@ impl QdrantVectorStore { pub fn new(url: &str, collection: &str) -> StoreResult<
 - `touch` is read-modify-write via `get_points` plus `set_payload`; touches of the same id inside one call are merged first (occurrences summed, newest timestamp and its log_id kept).
 - All writes use `wait = true` and counts use `exact = true` (read your writes). ClickHouse inserts are awaited to completion; no async inserts without wait.
 
+As built (P1), details the list above left open:
+
+- `logai_store_full::legacy_point_id(uuid)` is the id a v0.2.0 point reports. It is the same hash as `logai_embed::point_id_for_log` (a test checks they agree), repeated in `logai-store-full` so the ClickHouse-only `anomaly-runner` does not link fastembed and onnxruntime through `logai-embed`.
+- `QdrantVectorStore::ensure_ready` also creates payload indexes: `service` and `level` (keyword) and `timestamp_unix` (float). The float index accepts the integer `timestamp_unix` of v0.2.0 points; `tests/legacy_data.rs` checks such a point is found with service, level and time filters.
+- Payload read rules: `timestamp` (RFC 3339) wins over `timestamp_unix` because it has full precision on v0.2.0 points; the result is cut to milliseconds. A missing `log_id` falls back to the UUID point id; an unknown level string reads as `Info`.
+- `QdrantVectorStore::new` skips qdrant-client's version check (it makes a blocking request inside `build()`); per-request timeout 30 s. Upserts go in chunks of 256 points.
+- Every ClickHouse call has a 60 s limit (inserts: 30 s per chunk sent, 120 s for the end), and a timeout is `Unavailable`. `LogStats::storage_bytes` is `None` (the API keeps the v0.2.0 estimate).
+- Time bounds are bound as `fromUnixTimestamp64Milli(toInt64(?), 'UTC')`, so they compare at the millisecond.
+- `delete_older_than` counts first and skips the `DELETE` when nothing matches (no empty mutations).
+- Error classification (`src/error.rs`): ClickHouse codes 159, 202, 241, 252 plus 160, 203, 209, 210, 236, 242, 319, 394, 425, 439, 999, the setup problems 243 (disk full), 516, 192, 194, 497 (auth), 81 (no database), 60 (no table), the client's `SchemaMismatch`, network errors, timeouts and HTTP statuses without a code (except 400) are `Unavailable`; other codes are `Backend`. Qdrant gRPC `UNAVAILABLE`, `RESOURCE_EXHAUSTED`, `DEADLINE_EXCEEDED`, `ABORTED`, `CANCELLED`, `UNKNOWN`, `INTERNAL` (qdrant-client reports a refused connection as `INTERNAL` "Failed to connect"), I/O errors and HTTP 429/502/503/504 are `Unavailable`. Messages are flattened into a string error with `user:password@` removed from every URL.
+- L13 (four writers for 2 s) passed in repeated local runs against ClickHouse 24.1 at about 3,000 inserts of 20 rows into one partition; no too-many-parts error, so inserts stay plain synchronous inserts.
+- `logai-api` and `logai-anomaly` have a default feature `full` that enables `logai-store-full` (and `async-nats`, `NatsSink` in the API) and is required by their binaries. `stratum` (P6) depends on both with `default-features = false`, so the Lite binary does not link the ClickHouse, Qdrant and NATS clients. In the dependency list of section 2.1, `logai-store-full <- logai-api` is therefore optional.
+
 ---
 
 ## 4. Embedded backend (#22)
@@ -992,7 +1005,7 @@ One `tokio_util::sync::CancellationToken`, triggered by SIGTERM or Ctrl+C (reuse
 ### 6.6 HTTP surface
 
 - Everything the full API has, from `logai_api::protected_routes()`: the same paths, methods and JSON.
-- New in `logai-api` (P1), used by both modes: `POST /api/logs/batch`, body a JSON array of `RawLogEntry` (1 to 1000 items, axum's default 2 MB body limit), answers `200 {"accepted": n}`. 400 for an empty array, 413 for more than 1000 items, 503 for a full queue.
+- New in `logai-api` (P1), used by both modes: `POST /api/logs/batch`, body a JSON array of `RawLogEntry` (1 to 1000 items, axum's default 2 MB body limit), answers `200 {"accepted": n}`. 400 for an empty array, 413 for more than 1000 items, 503 for a full queue. Error bodies are the API's usual `{"error": "...", "code": N}` (for a full queue `"error": "ingest queue is full, retry later"`). Sink errors map the same way on all three ingest routes: `Full`, `Closed`, `Unavailable` give 503 with `Retry-After: 5`, `TooLarge` 413, `Rejected` 400. In Full, `NatsSink` answers `Full` when the NATS client's send buffer stays full for 2 s (NATS down); it checks every entry against the server's max payload before publishing, so an oversized entry rejects the whole batch with nothing sent. With NATS down, the client buffer (about 2,048 messages, the async-nats default) still accepts roughly two full 1,000-entry batches before the 503s start; those are delivered on reconnect or lost if the API stops first, the same as v0.2.0.
 - New in `stratum` (P6), Lite only: `GET /api/status` (auth like the rest):
 
 ```json
@@ -1442,7 +1455,7 @@ Until P0 merges, P2, P3 and P6 code against the signatures in this document.
 
 ### P1. Full backends and call-site migration (#21)
 
-Creates: `crates/logai-store-full/**` (including moved SQL builders and their tests), `crates/logai-api/src/lib.rs`, `crates/logai-api/src/nats_sink.rs`, `crates/logai-store-full/tests/conformance.rs`.
+Creates: `crates/logai-store-full/**` (including moved SQL builders and their tests), `crates/logai-api/src/lib.rs`, `crates/logai-api/src/nats_sink.rs`, `crates/logai-store-full/tests/conformance.rs`, `crates/logai-store-full/tests/legacy_data.rs` (v0.2.0 rows and points written the old way, then read through the stores), `crates/logai-api/tests/api.rs` (endpoint tests).
 
 Edits:
 - `crates/logai-api/**` (all files: `main.rs`, `state.rs`, `middleware.rs`, `handlers/*.rs`, `models/*.rs`, `Cargo.toml`)
@@ -1453,6 +1466,8 @@ Edits:
 - root `Cargo.toml` members
 
 Does not touch `crates/logai-worker` (P6 rewrites it). The worker keeps its direct ClickHouse and Qdrant code until P6 lands, and it keeps working because the table and payload formats do not change.
+
+Library surface for P6 (as built): `AppState::new(mode, logs, vectors, sink, embedder, rag_engine, jev)` fills in the default parsers, a reranker and empty session and service caches. `protected_routes()` returns the `/api` routes without any auth layer (Lite adds its own); `full_router(state)` adds `/health`, `require_api_key` and the open CORS layer exactly as v0.2.0. `GET /api/search` answers 400 when `from` or `to` is outside the representable time range (v0.2.0 passed any number to Qdrant). The `store-conformance` CI job fails if any case prints "skipped", so a misconfigured job cannot pass silently, and the `rust` job builds `logai-api` and `logai-anomaly` with `--no-default-features` so the Lite build cannot break unnoticed.
 
 Acceptance:
 - Conformance suites pass against ClickHouse 24.1 and Qdrant 1.15 in the `store-conformance` CI job.

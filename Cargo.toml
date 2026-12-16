@@ -5,6 +5,7 @@ members = [
     "crates/logai-store",
     "crates/logai-store-lite",
     "crates/logai-embed",
+    "crates/logai-store-full",
     "crates/logai-api",
     "crates/logai-cli",
     "crates/logai-worker",

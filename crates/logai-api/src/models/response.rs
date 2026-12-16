@@ -36,6 +36,11 @@ pub struct IngestResponse {
 }
 
 #[derive(Serialize)]
+pub struct BatchIngestResponse {
+    pub accepted: usize,
+}
+
+#[derive(Serialize)]
 pub struct RawIngestResponse {
     pub total: usize,
     pub parsed: usize,
@@ -140,14 +145,21 @@ pub struct StatsResponse {
     pub storage_mb: f64,
     /// Active LLM, for example "ollama • llama3.2:3b".
     pub llm_provider: String,
+    /// "full" or "lite".
+    pub mode: String,
+    /// "clickhouse" or "sqlite".
+    pub log_backend: String,
+    /// "qdrant" or "sqlite-vec".
+    pub vector_backend: String,
 }
 
-#[derive(Serialize, Deserialize, clickhouse::Row)]
+#[derive(Serialize, Deserialize)]
 pub struct RecentLogRow {
     pub log_id: String,
     pub service: String,
     pub level: String,
     pub message: String,
+    /// UTC, `%Y-%m-%d %H:%M:%S%.3f` (the text ClickHouse returned in v0.2.0).
     pub timestamp: String,
 }
 

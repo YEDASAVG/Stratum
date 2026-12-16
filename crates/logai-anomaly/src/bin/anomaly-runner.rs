@@ -1,5 +1,7 @@
 use logai_anomaly::AnomalyRunner;
 use logai_anomaly::config::load_config;
+use logai_store_full::{ClickHouseLogStore, DEFAULT_DATABASE};
+use std::sync::Arc;
 use tracing::{error, info, warn};
 
 const DEFAULT_CONFIG_PATH: &str = "config/anomaly-rules.toml";
@@ -104,11 +106,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let safe_clickhouse_url = redact_url_userinfo(&clickhouse_url);
     info!(
         clickhouse_url = %safe_clickhouse_url,
-        database = "logai",
+        database = DEFAULT_DATABASE,
         "Connecting anomaly detector to ClickHouse"
     );
 
-    let mut runner = AnomalyRunner::from_config(config, &clickhouse_url);
+    let store = Arc::new(ClickHouseLogStore::new(&clickhouse_url, DEFAULT_DATABASE));
+    let mut runner = AnomalyRunner::from_config(config, store);
     runner.run_until(shutdown_signal()).await?;
 
     info!("Anomaly runner shut down cleanly");
