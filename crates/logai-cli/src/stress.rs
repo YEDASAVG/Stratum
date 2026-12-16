@@ -297,11 +297,11 @@ async fn main() {
         "║ Workers:        {:>10}                                ║",
         args.workers
     );
-    println!("║ Format:         {:>10}                                ║", args.format);
     println!(
-        "║ Endpoint:       {:>42} ║",
-        args.endpoint
+        "║ Format:         {:>10}                                ║",
+        args.format
     );
+    println!("║ Endpoint:       {:>42} ║", args.endpoint);
     println!("╚═══════════════════════════════════════════════════════════╝");
     println!();
 
@@ -361,7 +361,7 @@ async fn main() {
 
     // Calculate batches needed
     let total_batches = if args.total > 0 {
-        (args.total as usize + args.batch - 1) / args.batch
+        (args.total as usize).div_ceil(args.batch)
     } else {
         usize::MAX
     };

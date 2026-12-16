@@ -7,18 +7,13 @@ use serde_json::{json, Value};
 
 use crate::jev_client::JevClient;
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub enum QueryIntent {
-    Search,   // "show me errors" → normal semantic search + RAG
-    Causal,   // "why did X crash" → backward causal chain analysis  
-    Summary,  // "summarize yesterday" → aggregate overview
-    Trace,    // "trace request abc123" → distributed trace view
-}
-
-impl Default for QueryIntent {
-    fn default() -> Self {
-        QueryIntent::Search
-    }
+    #[default]
+    Search, // "show me errors" → normal semantic search + RAG
+    Causal,  // "why did X crash" → backward causal chain analysis
+    Summary, // "summarize yesterday" → aggregate overview
+    Trace,   // "trace request abc123" → distributed trace view
 }
 
 /// Which path produced the classification.
@@ -53,17 +48,40 @@ pub struct QueryAnalyzer {
 impl QueryAnalyzer {
     pub fn new() -> Self {
         let time_patterns = vec![
-            (Regex::new(r"last\s+(\d+)\s*h(?:our)?s?").unwrap(), 3600, "seconds"),
-            (Regex::new(r"last\s+(\d+)\s*m(?:in(?:ute)?)?s?").unwrap(), 60, "seconds"),
-            (Regex::new(r"last\s+(\d+)\s*d(?:ay)?s?").unwrap(), 86400, "seconds"),
-            (Regex::new(r"past\s+(\d+)\s*h(?:our)?s?").unwrap(), 3600, "seconds"),
-            (Regex::new(r"past\s+(\d+)\s*m(?:in(?:ute)?)?s?").unwrap(), 60, "seconds"),
+            (
+                Regex::new(r"last\s+(\d+)\s*h(?:our)?s?").unwrap(),
+                3600,
+                "seconds",
+            ),
+            (
+                Regex::new(r"last\s+(\d+)\s*m(?:in(?:ute)?)?s?").unwrap(),
+                60,
+                "seconds",
+            ),
+            (
+                Regex::new(r"last\s+(\d+)\s*d(?:ay)?s?").unwrap(),
+                86400,
+                "seconds",
+            ),
+            (
+                Regex::new(r"past\s+(\d+)\s*h(?:our)?s?").unwrap(),
+                3600,
+                "seconds",
+            ),
+            (
+                Regex::new(r"past\s+(\d+)\s*m(?:in(?:ute)?)?s?").unwrap(),
+                60,
+                "seconds",
+            ),
         ];
         let service_pattern = Regex::new(
             r"\b(nginx|apache|mysql|postgres|redis|kafka|docker|kubernetes|k8s|api|auth|gateway|payment|order|user|checkout)\b",
         ).unwrap();
 
-        Self { time_patterns, service_pattern }
+        Self {
+            time_patterns,
+            service_pattern,
+        }
     }
 
     pub fn analyze(&self, query: &str) -> AnalyzedQuery {
@@ -93,7 +111,7 @@ impl QueryAnalyzer {
 
     fn detect_intent(&self, query: &str) -> QueryIntent {
         // Causal: WHY questions - needs backward chain analysis
-        if query.starts_with("why") 
+        if query.starts_with("why")
             || query.contains("what caused")
             || query.contains("root cause")
             || query.contains("reason for")
@@ -103,21 +121,28 @@ impl QueryAnalyzer {
         {
             return QueryIntent::Causal;
         }
-        
+
         // Trace: distributed tracing
         if query.contains("trace") || query.contains("request id") || query.contains("trace-id") {
             return QueryIntent::Trace;
         }
-        
+
         // Summary: aggregate view
-        if query.starts_with("summarize") || query.starts_with("summary") || query.contains("overview") {
+        if query.starts_with("summarize")
+            || query.starts_with("summary")
+            || query.contains("overview")
+        {
             return QueryIntent::Summary;
         }
-        
+
         QueryIntent::Search
     }
 
-    fn extract_time_range(&self, query: &str, now: DateTime<Utc>) -> (Option<DateTime<Utc>>, Option<DateTime<Utc>>) {
+    fn extract_time_range(
+        &self,
+        query: &str,
+        now: DateTime<Utc>,
+    ) -> (Option<DateTime<Utc>>, Option<DateTime<Utc>>) {
         if query.contains("yesterday") {
             return (Some(now - Duration::hours(24)), None);
         }
@@ -130,7 +155,8 @@ impl QueryAnalyzer {
         if query.contains("this month") {
             return (Some(now - Duration::days(30)), None);
         }
-        if query.contains("last hour") || query.contains("past hour") || query.contains("the hour") {
+        if query.contains("last hour") || query.contains("past hour") || query.contains("the hour")
+        {
             return (Some(now - Duration::hours(1)), None);
         }
         if query.contains("last minute") || query.contains("past minute") {
@@ -157,11 +183,18 @@ impl QueryAnalyzer {
     }
 
     fn extract_service(&self, query: &str) -> Option<String> {
-        self.service_pattern.find(query).map(|m| m.as_str().to_string())
+        self.service_pattern
+            .find(query)
+            .map(|m| m.as_str().to_string())
     }
 
     fn extract_level(&self, query: &str) -> Option<String> {
-        if query.contains("error") || query.contains("errors") || query.contains("failure") || query.contains("failed") || query.contains("crash") {
+        if query.contains("error")
+            || query.contains("errors")
+            || query.contains("failure")
+            || query.contains("failed")
+            || query.contains("crash")
+        {
             Some("Error".to_string())
         } else if query.contains("warn") || query.contains("warning") {
             Some("Warn".to_string())
@@ -169,8 +202,13 @@ impl QueryAnalyzer {
             Some("Debug".to_string())
         } else if query.contains("info") && !query.contains("information about") {
             Some("Info".to_string())
-        } else if query.contains("anomal") || query.contains("problem") || query.contains("issue") 
-            || query.contains("what happened") || query.contains("incident") || query.contains("outage") {
+        } else if query.contains("anomal")
+            || query.contains("problem")
+            || query.contains("issue")
+            || query.contains("what happened")
+            || query.contains("incident")
+            || query.contains("outage")
+        {
             Some("Error".to_string())
         } else {
             None
@@ -184,7 +222,10 @@ impl QueryAnalyzer {
             r"last\s+\d+\s*(?:hours?|minutes?|days?|h|m|d)\s*",
             r"past\s+\d+\s*(?:hours?|minutes?|days?|h|m|d)\s*",
             r"in the last\s+\d+\s*(?:hours?|minutes?|days?)\s*",
-            r"\byesterday\b", r"\btoday\b", r"\bthis\s+week\b", r"\bthis\s+month\b",
+            r"\byesterday\b",
+            r"\btoday\b",
+            r"\bthis\s+week\b",
+            r"\bthis\s+month\b",
         ];
 
         for pattern in remove_patterns {
@@ -193,10 +234,19 @@ impl QueryAnalyzer {
         }
 
         let filler_patterns = [
-            r"^show\s+me\s+", r"^give\s+me\s+", r"^what\s+are\s+(?:the\s+)?",
-            r"^what\s+is\s+(?:the\s+)?", r"^can\s+you\s+show\s+", r"^please\s+show\s+",
-            r"^find\s+(?:me\s+)?", r"^get\s+(?:me\s+)?", r"^list\s+(?:all\s+)?",
-            r"^display\s+", r"^tell\s+me\s+about\s+", r"^i\s+want\s+to\s+see\s+", r"\s+please$",
+            r"^show\s+me\s+",
+            r"^give\s+me\s+",
+            r"^what\s+are\s+(?:the\s+)?",
+            r"^what\s+is\s+(?:the\s+)?",
+            r"^can\s+you\s+show\s+",
+            r"^please\s+show\s+",
+            r"^find\s+(?:me\s+)?",
+            r"^get\s+(?:me\s+)?",
+            r"^list\s+(?:all\s+)?",
+            r"^display\s+",
+            r"^tell\s+me\s+about\s+",
+            r"^i\s+want\s+to\s+see\s+",
+            r"\s+please$",
         ];
 
         for pattern in filler_patterns {
@@ -244,21 +294,26 @@ impl QueryAnalyzer {
             }
         }));
 
-        questions.insert("level".to_string(), json!({
-            "type": "choice",
-            "instructions": "Which log severity is the user asking about in `query`? \
-                             Choose `any` unless the query clearly restricts severity.",
-            "criteria": {
-                "Error": "Asks about errors, failures, crashes, outages or incidents",
-                "Warn":  "Asks about warnings specifically",
-                "Info":  "Asks about informational messages specifically",
-                "Debug": "Asks about debug output specifically",
-                "any":   "Does not restrict severity, or asks about everything"
-            }
-        }));
+        questions.insert(
+            "level".to_string(),
+            json!({
+                "type": "choice",
+                "instructions": "Which log severity is the user asking about in `query`? \
+                                 Choose `any` unless the query clearly restricts severity.",
+                "criteria": {
+                    "Error": "Asks about errors, failures, crashes, outages or incidents",
+                    "Warn":  "Asks about warnings specifically",
+                    "Info":  "Asks about informational messages specifically",
+                    "Debug": "Asks about debug output specifically",
+                    "any":   "Does not restrict severity, or asks about everything"
+                }
+            }),
+        );
 
-        let services: Vec<&String> =
-            known_services.iter().take(Self::MAX_SERVICE_OPTIONS).collect();
+        let services: Vec<&String> = known_services
+            .iter()
+            .take(Self::MAX_SERVICE_OPTIONS)
+            .collect();
         if !services.is_empty() {
             let mut criteria = serde_json::Map::new();
             for name in &services {
@@ -273,24 +328,30 @@ impl QueryAnalyzer {
             );
             // Guard. The Choice must return one of its options, so a query
             // naming a non-service still picks the nearest one.
-            questions.insert("service_named".to_string(), json!({
-                "type": "noul",
-                "instructions": "Does `query` name or clearly refer to one of the \
-                                 services listed in `known_services`?",
-                "criteria": {
-                    "true": "Names one of those services, or an unmistakable short form of one",
-                    "false": "Names no service, or names a feature, page or concept \
-                              that is not one of those services"
-                }
-            }));
+            questions.insert(
+                "service_named".to_string(),
+                json!({
+                    "type": "noul",
+                    "instructions": "Does `query` name or clearly refer to one of the \
+                                     services listed in `known_services`?",
+                    "criteria": {
+                        "true": "Names one of those services, or an unmistakable short form of one",
+                        "false": "Names no service, or names a feature, page or concept \
+                                  that is not one of those services"
+                    }
+                }),
+            );
 
-            questions.insert("service".to_string(), json!({
-                "type": "choice",
-                "instructions": "Which service is `query` asking about? Match on meaning, \
-                                 not exact spelling: a query about \"payments\" refers to a \
-                                 service named `payments-api`.",
-                "criteria": criteria
-            }));
+            questions.insert(
+                "service".to_string(),
+                json!({
+                    "type": "choice",
+                    "instructions": "Which service is `query` asking about? Match on meaning, \
+                                     not exact spelling: a query about \"payments\" refers to a \
+                                     service named `payments-api`.",
+                    "criteria": criteria
+                }),
+            );
         }
 
         let state = json!({
@@ -352,14 +413,12 @@ impl QueryAnalyzer {
                 .map(|p| p >= 0.5)
                 .unwrap_or(true);
 
-            analyzed.service = if names_a_service
-                && confidence >= Self::FILTER_FLOOR
-                && choice != "none"
-            {
-                Some(choice.to_string())
-            } else {
-                None
-            };
+            analyzed.service =
+                if names_a_service && confidence >= Self::FILTER_FLOOR && choice != "none" {
+                    Some(choice.to_string())
+                } else {
+                    None
+                };
             analyzed.classified_by = Classifier::Jev;
         }
 
@@ -388,17 +447,17 @@ mod tests {
     #[test]
     fn test_intent_detection() {
         let analyzer = QueryAnalyzer::new();
-        
+
         let result = analyzer.analyze("why did payment crash at 3am");
         assert_eq!(result.intent, QueryIntent::Causal);
         assert_eq!(result.service, Some("payment".to_string()));
-        
+
         let result = analyzer.analyze("show me errors last hour");
         assert_eq!(result.intent, QueryIntent::Search);
-        
+
         let result = analyzer.analyze("what caused the outage");
         assert_eq!(result.intent, QueryIntent::Causal);
-        
+
         let result = analyzer.analyze("summarize yesterday");
         assert_eq!(result.intent, QueryIntent::Summary);
     }

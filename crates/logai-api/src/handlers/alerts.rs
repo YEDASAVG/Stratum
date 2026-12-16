@@ -1,12 +1,14 @@
 use axum::{
+    Json,
     extract::{Query, State},
     http::StatusCode,
-    Json,
 };
 use std::sync::Arc;
 use tracing::info;
 
-use crate::models::{AlertItem, AlertsQuery, AlertsResponse, AnomaliesQuery, AnomaliesResponse, AnomalyItem};
+use crate::models::{
+    AlertItem, AlertsQuery, AlertsResponse, AnomaliesQuery, AnomaliesResponse, AnomalyItem,
+};
 use crate::state::AppState;
 
 pub async fn get_alerts(
@@ -34,7 +36,8 @@ pub async fn get_alerts(
         }
     };
 
-    let rows: Vec<(String, String, String, i64)> = state.clickhouse
+    let rows: Vec<(String, String, String, i64)> = state
+        .clickhouse
         .query(query)
         .fetch_all()
         .await
@@ -44,7 +47,9 @@ pub async fn get_alerts(
         .into_iter()
         .enumerate()
         .map(|(i, (service, level, message, ts))| {
-            let severity = if message.to_lowercase().contains("critical") || message.to_lowercase().contains("fatal") {
+            let severity = if message.to_lowercase().contains("critical")
+                || message.to_lowercase().contains("fatal")
+            {
                 "critical"
             } else if level == "Error" {
                 "warning"
@@ -56,7 +61,11 @@ pub async fn get_alerts(
                 id: format!("alert-{}", i),
                 service,
                 severity: severity.to_string(),
-                message: if message.len() > 100 { format!("{}...", &message[..97]) } else { message },
+                message: if message.len() > 100 {
+                    format!("{}...", &message[..97])
+                } else {
+                    message
+                },
                 status: "firing".to_string(),
                 fired_at: chrono::DateTime::from_timestamp(ts / 1000, 0)
                     .map(|dt| dt.format("%H:%M:%S").to_string())
@@ -80,11 +89,15 @@ pub async fn get_anomalies(
     let now = chrono::Utc::now();
 
     let services_query = match &params.service {
-        Some(s) => format!("SELECT DISTINCT service FROM logs WHERE service = '{}' LIMIT 20", s),
+        Some(s) => format!(
+            "SELECT DISTINCT service FROM logs WHERE service = '{}' LIMIT 20",
+            s
+        ),
         None => "SELECT DISTINCT service FROM logs LIMIT 20".to_string(),
     };
 
-    let services: Vec<String> = state.clickhouse
+    let services: Vec<String> = state
+        .clickhouse
         .query(&services_query)
         .fetch_all()
         .await
@@ -100,7 +113,8 @@ pub async fn get_anomalies(
             .await
             .unwrap_or(0);
 
-        let baseline_errors: f64 = state.clickhouse
+        let baseline_errors: f64 = state
+            .clickhouse
             .query(&format!(
                 "SELECT avg(error_count) FROM (
                     SELECT count(*) as error_count 
@@ -144,7 +158,8 @@ pub async fn get_anomalies(
             .await
             .unwrap_or(0);
 
-        let baseline_volume: f64 = state.clickhouse
+        let baseline_volume: f64 = state
+            .clickhouse
             .query(&format!(
                 "SELECT avg(log_count) FROM (
                     SELECT count(*) as log_count 

@@ -4,7 +4,6 @@ use serde::Deserialize;
 use std::fs;
 use std::path::Path;
 
-
 // Main config structure
 #[derive(Debug, Deserialize)]
 pub struct AnomalyConfig {
@@ -135,7 +134,7 @@ pub enum Severity {
 }
 
 // alert config for a rule
-#[derive(Debug, Deserialize)] 
+#[derive(Debug, Deserialize)]
 pub struct AlertSettings {
     // severity level of alerts from this rule
     pub severity: Severity,

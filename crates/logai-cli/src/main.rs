@@ -2,7 +2,7 @@
 
 use clap::{Parser, Subcommand};
 use colored::Colorize;
-use comfy_table::{Table, presets::UTF8_FULL};
+use comfy_table::{presets::UTF8_FULL, Table};
 use serde::{Deserialize, Serialize};
 use std::io::{self, BufRead, Write};
 use std::process::Command as ProcessCommand;
@@ -148,13 +148,13 @@ struct LogEntry {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
-    
+
     // Set up logging based on verbose flag
     if cli.verbose {
         std::env::set_var("RUST_LOG", "debug");
         eprintln!("{}", "Verbose mode enabled".dimmed());
     }
-    
+
     // Build client with optional API key header
     let mut headers = reqwest::header::HeaderMap::new();
     if let Some(ref key) = cli.api_key {
@@ -174,7 +174,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Commands::Status => {
             check_status(&client, &cli.api_url).await?;
         }
-        Commands::Ingest { file, format, service } => {
+        Commands::Ingest {
+            file,
+            format,
+            service,
+        } => {
             ingest_file(&client, &cli.api_url, &file, &format, &service, cli.verbose).await?;
         }
         Commands::Logs { limit, level } => {
@@ -209,10 +213,7 @@ async fn ask_ai(
     println!("{}", "─".repeat(50).dimmed());
 
     let url = format!("{}/api/ask?q={}", api_url, urlencoding::encode(question));
-    let response = client
-        .get(&url)
-        .send()
-        .await?;
+    let response = client.get(&url).send().await?;
 
     if !response.status().is_success() {
         let error = response.text().await?;
@@ -257,11 +258,13 @@ async fn search_logs(
     println!("\n{} \"{}\"", "🔍 Searching:".cyan().bold(), query);
     println!("{}", "─".repeat(60).dimmed());
 
-    let url = format!("{}/api/search?q={}&limit={}", api_url, urlencoding::encode(query), limit);
-    let response = client
-        .get(&url)
-        .send()
-        .await?;
+    let url = format!(
+        "{}/api/search?q={}&limit={}",
+        api_url,
+        urlencoding::encode(query),
+        limit
+    );
+    let response = client.get(&url).send().await?;
 
     if !response.status().is_success() {
         let error = response.text().await?;
@@ -313,7 +316,11 @@ async fn search_logs(
     }
 
     println!("{table}");
-    println!("\n{} {}", "Found:".dimmed(), results.len().to_string().green());
+    println!(
+        "\n{} {}",
+        "Found:".dimmed(),
+        results.len().to_string().green()
+    );
 
     Ok(())
 }
@@ -329,7 +336,11 @@ async fn check_status(
     print!("  API Server ({})... ", api_url);
     io::stdout().flush()?;
 
-    match client.get(format!("{}/api/search?q=test", api_url)).send().await {
+    match client
+        .get(format!("{}/api/search?q=test", api_url))
+        .send()
+        .await
+    {
         Ok(resp) if resp.status().is_success() => {
             println!("{}", "✓ Running".green());
         }
@@ -405,7 +416,7 @@ async fn ingest_file(
     let reader = BufReader::new(file);
     let lines: Vec<String> = reader
         .lines()
-        .filter_map(|l| l.ok())
+        .map_while(Result::ok)
         .filter(|l| !l.trim().is_empty())
         .collect();
 
@@ -415,7 +426,11 @@ async fn ingest_file(
     if verbose && !lines.is_empty() {
         println!("\n{}", "Sample lines:".yellow());
         for (i, line) in lines.iter().take(3).enumerate() {
-            let preview = if line.len() > 80 { format!("{}...", &line[..77]) } else { line.clone() };
+            let preview = if line.len() > 80 {
+                format!("{}...", &line[..77])
+            } else {
+                line.clone()
+            };
             println!("  [{}] {}", i + 1, preview.dimmed());
         }
         println!();
@@ -426,7 +441,9 @@ async fn ingest_file(
         let pb = indicatif::ProgressBar::new(total as u64);
         pb.set_style(
             indicatif::ProgressStyle::default_bar()
-                .template("{spinner:.green} [{elapsed_precise}] [{bar:40.cyan/blue}] {pos}/{len} ({eta})")?
+                .template(
+                    "{spinner:.green} [{elapsed_precise}] [{bar:40.cyan/blue}] {pos}/{len} ({eta})",
+                )?
                 .progress_chars("#>-"),
         );
 
@@ -466,7 +483,7 @@ async fn ingest_file(
         println!("\n{}", "Results:".green().bold());
         println!("  {} {}", "Success:".dimmed(), success.to_string().green());
         println!("  {} {}", "Failed:".dimmed(), failed.to_string().red());
-        
+
         if verbose {
             if let Some(err) = last_error {
                 println!("\n{} {}", "Last error:".red(), err);
@@ -497,7 +514,11 @@ async fn ingest_file(
             Ok(resp) => {
                 if resp.status().is_success() {
                     let response_text = resp.text().await.unwrap_or_default();
-                    println!("\n{} Ingested {} logs successfully!", "✓".green().bold(), total);
+                    println!(
+                        "\n{} Ingested {} logs successfully!",
+                        "✓".green().bold(),
+                        total
+                    );
                     if verbose && !response_text.is_empty() {
                         println!("{} {}", "Response:".yellow(), response_text);
                     }
@@ -535,15 +556,17 @@ async fn show_logs(
     level: Option<String>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let query = level.unwrap_or_else(|| "*".to_string());
-    
+
     println!("\n{}", "📋 Recent Logs".cyan().bold());
     println!("{}", "─".repeat(80).dimmed());
 
-    let url = format!("{}/api/search?q={}&limit={}", api_url, urlencoding::encode(&query), limit);
-    let response = client
-        .get(&url)
-        .send()
-        .await?;
+    let url = format!(
+        "{}/api/search?q={}&limit={}",
+        api_url,
+        urlencoding::encode(&query),
+        limit
+    );
+    let response = client.get(&url).send().await?;
 
     if !response.status().is_success() {
         let error = response.text().await?;
@@ -603,29 +626,56 @@ async fn show_stats(
     match client.get(&url).send().await {
         Ok(resp) if resp.status().is_success() => {
             let stats: StatsResponse = resp.json().await?;
-            println!("  {} {}", "Total Logs:".dimmed(), stats.total_logs.to_string().green());
-            println!("  {} {}", "Logs (24h):".dimmed(), stats.logs_24h.to_string().yellow());
-            println!("  {} {}", "Errors:".dimmed(), stats.error_count.to_string().red());
-            println!("  {} {}", "Services:".dimmed(), stats.services_count.to_string().cyan());
-            println!("  {} {}", "Embeddings:".dimmed(), stats.embeddings_count.to_string().magenta());
+            println!(
+                "  {} {}",
+                "Total Logs:".dimmed(),
+                stats.total_logs.to_string().green()
+            );
+            println!(
+                "  {} {}",
+                "Logs (24h):".dimmed(),
+                stats.logs_24h.to_string().yellow()
+            );
+            println!(
+                "  {} {}",
+                "Errors:".dimmed(),
+                stats.error_count.to_string().red()
+            );
+            println!(
+                "  {} {}",
+                "Services:".dimmed(),
+                stats.services_count.to_string().cyan()
+            );
+            println!(
+                "  {} {}",
+                "Embeddings:".dimmed(),
+                stats.embeddings_count.to_string().magenta()
+            );
             println!("  {} {:.2} MB", "Storage:".dimmed(), stats.storage_mb);
         }
         _ => {
             // Fallback: Query ClickHouse directly
             println!("  {} (querying directly...)", "API unavailable".yellow());
-            
+
             // Get basic counts from ClickHouse
             let ch_url = "http://localhost:8123";
-            
+
             // Total logs
-            match client.get(format!("{}/?query=SELECT%20count(*)%20FROM%20logai.logs", ch_url)).send().await {
+            match client
+                .get(format!(
+                    "{}/?query=SELECT%20count(*)%20FROM%20logai.logs",
+                    ch_url
+                ))
+                .send()
+                .await
+            {
                 Ok(resp) if resp.status().is_success() => {
                     let count = resp.text().await?.trim().to_string();
                     println!("  {} {}", "Total Logs:".dimmed(), count.green());
                 }
                 _ => println!("  {} {}", "Total Logs:".dimmed(), "N/A".red()),
             }
-            
+
             // Logs last 24h
             match client.get(format!("{}/?query=SELECT%20count(*)%20FROM%20logai.logs%20WHERE%20timestamp%20%3E%20now()%20-%20INTERVAL%201%20DAY", ch_url)).send().await {
                 Ok(resp) if resp.status().is_success() => {
@@ -634,7 +684,7 @@ async fn show_stats(
                 }
                 _ => println!("  {} {}", "Logs (24h):".dimmed(), "N/A".red()),
             }
-            
+
             // Error count
             match client.get(format!("{}/?query=SELECT%20count(*)%20FROM%20logai.logs%20WHERE%20level%20%3D%20%27Error%27", ch_url)).send().await {
                 Ok(resp) if resp.status().is_success() => {
@@ -643,22 +693,37 @@ async fn show_stats(
                 }
                 _ => println!("  {} {}", "Errors:".dimmed(), "N/A".red()),
             }
-            
+
             // Unique services
-            match client.get(format!("{}/?query=SELECT%20count(DISTINCT%20service)%20FROM%20logai.logs", ch_url)).send().await {
+            match client
+                .get(format!(
+                    "{}/?query=SELECT%20count(DISTINCT%20service)%20FROM%20logai.logs",
+                    ch_url
+                ))
+                .send()
+                .await
+            {
                 Ok(resp) if resp.status().is_success() => {
                     let count = resp.text().await?.trim().to_string();
                     println!("  {} {}", "Services:".dimmed(), count.cyan());
                 }
                 _ => println!("  {} {}", "Services:".dimmed(), "N/A".red()),
             }
-            
+
             // Qdrant embeddings count
-            match client.get("http://localhost:6333/collections/log_embeddings").send().await {
+            match client
+                .get("http://localhost:6333/collections/log_embeddings")
+                .send()
+                .await
+            {
                 Ok(resp) if resp.status().is_success() => {
                     let body: serde_json::Value = resp.json().await?;
                     if let Some(count) = body["result"]["points_count"].as_u64() {
-                        println!("  {} {}", "Embeddings:".dimmed(), count.to_string().magenta());
+                        println!(
+                            "  {} {}",
+                            "Embeddings:".dimmed(),
+                            count.to_string().magenta()
+                        );
                     }
                 }
                 _ => println!("  {} {}", "Embeddings:".dimmed(), "N/A".red()),
@@ -686,7 +751,11 @@ fn start_server(port: u16) -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or_else(|| std::path::PathBuf::from("./target/release/logai-api"));
 
     if !binary.exists() {
-        println!("{} logai-api binary not found at {:?}", "Error:".red().bold(), binary);
+        println!(
+            "{} logai-api binary not found at {:?}",
+            "Error:".red().bold(),
+            binary
+        );
         println!("Run: cargo build --release");
         return Ok(());
     }
@@ -697,7 +766,11 @@ fn start_server(port: u16) -> Result<(), Box<dyn std::error::Error>> {
         .status()?;
 
     if !status.success() {
-        println!("{} Server exited with status: {}", "Error:".red().bold(), status);
+        println!(
+            "{} Server exited with status: {}",
+            "Error:".red().bold(),
+            status
+        );
     }
 
     Ok(())
@@ -736,7 +809,7 @@ async fn show_alerts(
     match client.get(&url).send().await {
         Ok(resp) if resp.status().is_success() => {
             let data: AlertResponse = resp.json().await?;
-            
+
             if data.alerts.is_empty() {
                 println!("  {} No active alerts", "✓".green());
             } else {
@@ -773,7 +846,11 @@ async fn show_alerts(
                 }
 
                 println!("{table}");
-                println!("\n{} {} alerts", "Total:".dimmed(), data.alerts.len().to_string().yellow());
+                println!(
+                    "\n{} {} alerts",
+                    "Total:".dimmed(),
+                    data.alerts.len().to_string().yellow()
+                );
             }
         }
         _ => {
@@ -781,7 +858,10 @@ async fn show_alerts(
             println!("  {} Alert API not available", "⚠".yellow());
             println!();
             println!("  Run the anomaly runner to detect alerts:");
-            println!("  {}", "RUST_LOG=info cargo run -p logai-anomaly --bin anomaly-runner".dimmed());
+            println!(
+                "  {}",
+                "RUST_LOG=info cargo run -p logai-anomaly --bin anomaly-runner".dimmed()
+            );
         }
     }
 
@@ -822,7 +902,7 @@ async fn check_anomalies(
     match client.get(&url).send().await {
         Ok(resp) if resp.status().is_success() => {
             let data: AnomalyResponse = resp.json().await?;
-            
+
             println!("  {} {}", "Checked at:".dimmed(), data.checked_at);
             println!();
 
@@ -852,7 +932,11 @@ async fn check_anomalies(
                     );
                     println!();
                 }
-                println!("{} {} anomalies found", "Total:".dimmed(), data.anomalies.len().to_string().red());
+                println!(
+                    "{} {} anomalies found",
+                    "Total:".dimmed(),
+                    data.anomalies.len().to_string().red()
+                );
             }
         }
         _ => {
@@ -903,23 +987,67 @@ async fn interactive_chat(
 ) -> Result<(), Box<dyn std::error::Error>> {
     // Generate unique session ID
     let session_id = uuid::Uuid::new_v4().to_string();
-    
+
     // Print banner
     println!();
-    println!("{}", "╔════════════════════════════════════════════════════════════════╗".cyan());
-    println!("{}", "║           🤖 LogAI Interactive Debugging Chat                  ║".cyan().bold());
-    println!("{}", "╠════════════════════════════════════════════════════════════════╣".cyan());
-    println!("{}", "║  Ask questions about your logs in natural language.            ║".cyan());
-    println!("{}", "║  The AI remembers conversation context for follow-up queries.  ║".cyan());
-    println!("{}", "║                                                                ║".cyan());
-    println!("{}", "║  Commands:                                                     ║".cyan());
-    println!("{}", "║    /help     - Show available commands                         ║".cyan());
-    println!("{}", "║    /clear    - Clear conversation history                      ║".cyan());
-    println!("{}", "║    /logs     - Show source logs from last query                ║".cyan());
-    println!("{}", "║    /tips     - Show debugging tips                             ║".cyan());
-    println!("{}", "║    /status   - Show system status                              ║".cyan());
-    println!("{}", "║    /exit     - Exit chat                                       ║".cyan());
-    println!("{}", "╚════════════════════════════════════════════════════════════════╝".cyan());
+    println!(
+        "{}",
+        "╔════════════════════════════════════════════════════════════════╗".cyan()
+    );
+    println!(
+        "{}",
+        "║           🤖 LogAI Interactive Debugging Chat                  ║"
+            .cyan()
+            .bold()
+    );
+    println!(
+        "{}",
+        "╠════════════════════════════════════════════════════════════════╣".cyan()
+    );
+    println!(
+        "{}",
+        "║  Ask questions about your logs in natural language.            ║".cyan()
+    );
+    println!(
+        "{}",
+        "║  The AI remembers conversation context for follow-up queries.  ║".cyan()
+    );
+    println!(
+        "{}",
+        "║                                                                ║".cyan()
+    );
+    println!(
+        "{}",
+        "║  Commands:                                                     ║".cyan()
+    );
+    println!(
+        "{}",
+        "║    /help     - Show available commands                         ║".cyan()
+    );
+    println!(
+        "{}",
+        "║    /clear    - Clear conversation history                      ║".cyan()
+    );
+    println!(
+        "{}",
+        "║    /logs     - Show source logs from last query                ║".cyan()
+    );
+    println!(
+        "{}",
+        "║    /tips     - Show debugging tips                             ║".cyan()
+    );
+    println!(
+        "{}",
+        "║    /status   - Show system status                              ║".cyan()
+    );
+    println!(
+        "{}",
+        "║    /exit     - Exit chat                                       ║".cyan()
+    );
+    println!(
+        "{}",
+        "╚════════════════════════════════════════════════════════════════╝".cyan()
+    );
     println!();
     println!("{} {}", "Session:".dimmed(), session_id[..8].yellow());
     println!();
@@ -931,7 +1059,16 @@ async fn interactive_chat(
 
     // Handle initial question if provided
     if let Some(ref q) = initial_question {
-        process_chat_message(client, api_url, &session_id, q, &mut conversation_history, &mut last_sources, &mut last_source_logs).await?;
+        process_chat_message(
+            client,
+            api_url,
+            &session_id,
+            q,
+            &mut conversation_history,
+            &mut last_sources,
+            &mut last_source_logs,
+        )
+        .await?;
     }
 
     // REPL loop
@@ -968,8 +1105,14 @@ async fn interactive_chat(
                     println!();
                     println!("{}", "Example Questions:".yellow().bold());
                     println!("  • {}", "What errors happened in the last hour?".dimmed());
-                    println!("  • {}", "Are there any timeout issues in payment-service?".dimmed());
-                    println!("  • {}", "What's causing the database connection failures?".dimmed());
+                    println!(
+                        "  • {}",
+                        "Are there any timeout issues in payment-service?".dimmed()
+                    );
+                    println!(
+                        "  • {}",
+                        "What's causing the database connection failures?".dimmed()
+                    );
                     println!("  • {}", "Show me the error pattern for nginx".dimmed());
                     println!("  • {}", "Why is auth-service failing?".dimmed());
                     println!();
@@ -1015,14 +1158,27 @@ async fn interactive_chat(
                     }
                 }
                 _ => {
-                    println!("{} Unknown command. Type {} for help.", "⚠".yellow(), "/help".cyan());
+                    println!(
+                        "{} Unknown command. Type {} for help.",
+                        "⚠".yellow(),
+                        "/help".cyan()
+                    );
                 }
             }
             continue;
         }
 
         // Process as chat message
-        process_chat_message(client, api_url, &session_id, input, &mut conversation_history, &mut last_sources, &mut last_source_logs).await?;
+        process_chat_message(
+            client,
+            api_url,
+            &session_id,
+            input,
+            &mut conversation_history,
+            &mut last_sources,
+            &mut last_source_logs,
+        )
+        .await?;
     }
 
     Ok(())
@@ -1041,7 +1197,7 @@ async fn process_chat_message(
     println!("{}", "Thinking...".dimmed());
 
     let url = format!("{}/api/chat", api_url);
-    
+
     // Build history messages
     let mut history_messages = Vec::new();
     for (q, a) in history.iter() {
@@ -1054,7 +1210,7 @@ async fn process_chat_message(
             content: a.clone(),
         });
     }
-    
+
     let request_body = ChatRequest {
         session_id: session_id.to_string(),
         message: message.to_string(),
@@ -1062,7 +1218,7 @@ async fn process_chat_message(
     };
 
     let start = std::time::Instant::now();
-    
+
     let response = client
         .post(&url)
         .header("Content-Type", "application/json")
@@ -1077,14 +1233,14 @@ async fn process_chat_message(
 
             // Clear "Thinking..." and print answer
             print!("\x1B[1A\x1B[2K"); // Move up and clear line
-            
+
             println!("{}", "─".repeat(60).dimmed());
             println!("{}", "AI:".cyan().bold());
             println!();
-            
+
             // Print answer with word wrapping
             print_wrapped(&result.answer, 70);
-            
+
             println!();
             println!("{}", "─".repeat(60).dimmed());
             println!(
@@ -1114,12 +1270,15 @@ async fn process_chat_message(
             print!("\x1B[1A\x1B[2K");
             let status = resp.status();
             let error = resp.text().await.unwrap_or_default();
-            
+
             if status.as_u16() == 404 {
                 // Fallback to /api/ask if /api/chat not available
-                println!("{} Chat API not available, using single-query mode.", "⚠".yellow());
+                println!(
+                    "{} Chat API not available, using single-query mode.",
+                    "⚠".yellow()
+                );
                 println!("{}", "─".repeat(60).dimmed());
-                
+
                 // Use ask endpoint as fallback
                 let ask_url = format!("{}/api/ask?q={}", api_url, urlencoding::encode(message));
                 match client.get(&ask_url).send().await {
@@ -1138,7 +1297,7 @@ async fn process_chat_message(
                             result.response_time_ms.to_string().yellow()
                         );
                         println!();
-                        
+
                         history.push((message.to_string(), result.answer.clone()));
                     }
                     _ => {
@@ -1152,7 +1311,10 @@ async fn process_chat_message(
         Err(e) => {
             print!("\x1B[1A\x1B[2K");
             println!("{} Connection failed: {}", "Error:".red().bold(), e);
-            println!("{}", "Make sure the API server is running (logai serve)".dimmed());
+            println!(
+                "{}",
+                "Make sure the API server is running (logai serve)".dimmed()
+            );
         }
     }
 
@@ -1168,11 +1330,9 @@ fn print_wrapped(text: &str, width: usize) {
             // Word wrap
             let mut current_line = String::new();
             for word in line.split_whitespace() {
-                if current_line.len() + word.len() + 1 > width {
-                    if !current_line.is_empty() {
-                        println!("  {}", current_line);
-                        current_line.clear();
-                    }
+                if current_line.len() + word.len() + 1 > width && !current_line.is_empty() {
+                    println!("  {}", current_line);
+                    current_line.clear();
                 }
                 if !current_line.is_empty() {
                     current_line.push(' ');

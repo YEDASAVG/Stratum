@@ -1,8 +1,4 @@
-use axum::{
-    extract::State,
-    http::StatusCode,
-    Json,
-};
+use axum::{Json, extract::State, http::StatusCode};
 use logai_core::{LogEntry, RawLogEntry};
 use std::sync::Arc;
 use tracing::info;

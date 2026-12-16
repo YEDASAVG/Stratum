@@ -126,7 +126,10 @@ async fn main() {
         );
 
         assert_eq!(rules.from.is_some(), jevd.from.is_some());
-        assert!(matches!(jevd.classified_by, Classifier::Jev | Classifier::Rules));
+        assert!(matches!(
+            jevd.classified_by,
+            Classifier::Jev | Classifier::Rules
+        ));
     }
 
     let n = queries.len();

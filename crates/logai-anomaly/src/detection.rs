@@ -223,14 +223,14 @@ impl AnomalyDetector {
                 )
             }
         };
-        
+
         let result: f64 = self
             .clickhouse
             .query(&query)
             .fetch_one()
             .await
             .unwrap_or(0.0);
-        
+
         Ok(result)
     }
 

@@ -1,7 +1,7 @@
 use axum::{
+    Json,
     extract::{Query, State},
     http::StatusCode,
-    Json,
 };
 use qdrant_client::qdrant::{Condition, Filter, Range, SearchPointsBuilder};
 use std::sync::Arc;
@@ -9,7 +9,9 @@ use std::time::Instant;
 use tracing::info;
 
 use crate::handlers::get_string;
-use crate::models::{AskQuery, AskResponse, CausalChainResponse, QueryAnalysisResponse, SearchQuery, SearchResult};
+use crate::models::{
+    AskQuery, AskResponse, CausalChainResponse, QueryAnalysisResponse, SearchQuery, SearchResult,
+};
 use crate::state::{AppState, COLLECTION_NAME};
 
 pub async fn search_logs(
@@ -163,7 +165,10 @@ pub async fn ask_logs(
         })
         .collect();
 
-    info!(logs_found = logs_with_scores.len(), "Logs retrieved from Qdrant");
+    info!(
+        logs_found = logs_with_scores.len(),
+        "Logs retrieved from Qdrant"
+    );
 
     if logs_with_scores.is_empty() {
         return Err((StatusCode::NOT_FOUND, "No relevant logs found".to_string()));

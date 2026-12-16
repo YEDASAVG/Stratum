@@ -1,6 +1,6 @@
-use axum::{http::StatusCode, Json};
-use serde::{Deserialize, Serialize};
+use axum::{Json, http::StatusCode};
 use logai_rag::{CausalChain, CausalLink, LogEvent};
+use serde::{Deserialize, Serialize};
 
 /// JSON error response
 #[derive(Serialize)]
@@ -11,16 +11,19 @@ pub struct ApiError {
 
 impl ApiError {
     pub fn new(status: StatusCode, message: impl Into<String>) -> (StatusCode, Json<Self>) {
-        (status, Json(Self {
-            error: message.into(),
-            code: status.as_u16(),
-        }))
+        (
+            status,
+            Json(Self {
+                error: message.into(),
+                code: status.as_u16(),
+            }),
+        )
     }
-    
+
     pub fn not_found(message: impl Into<String>) -> (StatusCode, Json<Self>) {
         Self::new(StatusCode::NOT_FOUND, message)
     }
-    
+
     pub fn internal(message: impl Into<String>) -> (StatusCode, Json<Self>) {
         Self::new(StatusCode::INTERNAL_SERVER_ERROR, message)
     }

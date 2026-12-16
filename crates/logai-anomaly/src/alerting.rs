@@ -43,6 +43,12 @@ pub struct AlertEngine {
     cooldowns: HashMap<String, u64>,
 }
 
+impl Default for AlertEngine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl AlertEngine {
     // create new alert engine
     pub fn new() -> Self {
@@ -67,14 +73,14 @@ impl AlertEngine {
                 rule_name: anomaly.rule_name.clone(),
                 service: anomaly.service.clone(),
             };
-            
+
             // Check if alert exists and if we should send
             let should_send = if let Some(existing) = self.active_alerts.get(&key) {
                 self.should_alert(existing, &anomaly.rule_name, now)
             } else {
                 true // New alert, always send
             };
-            
+
             if should_send {
                 if let Some(existing) = self.active_alerts.get_mut(&key) {
                     // Update existing alert

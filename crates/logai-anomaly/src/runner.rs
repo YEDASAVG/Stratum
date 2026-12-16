@@ -52,8 +52,10 @@ impl AnomalyRunner {
         let check_interval = Duration::from_secs(self.config.check_interval_seconds);
         let mut ticker = interval(check_interval);
 
-        println!("Starting anomaly detection loop (interval: {}s",
-        self.config.check_interval_seconds);
+        println!(
+            "Starting anomaly detection loop (interval: {}s",
+            self.config.check_interval_seconds
+        );
 
         loop {
             ticker.tick().await;
@@ -63,7 +65,11 @@ impl AnomalyRunner {
                 match self.detector.check_rule(rule).await {
                     Ok(anomalies) => {
                         if !anomalies.is_empty() {
-                            println!("Detected {} anomalies for rule '{}", anomalies.len(), rule.name);
+                            println!(
+                                "Detected {} anomalies for rule '{}",
+                                anomalies.len(),
+                                rule.name
+                            );
 
                             // process through alerts engine deduplication
                             let alerts = self.alert_engine.process_anomalies(anomalies);
