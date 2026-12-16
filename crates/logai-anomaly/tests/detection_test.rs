@@ -91,6 +91,7 @@ async fn test_alert_engine() {
 }
 
 #[tokio::test]
+#[ignore = "sends a real Slack message; run with SLACK_WEBHOOK_URL set: cargo test -- --ignored"]
 async fn test_slack_client() {
     dotenv::dotenv().ok();
     let webhook_url =
