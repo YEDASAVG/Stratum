@@ -1095,10 +1095,16 @@ impl Collector {
 pub enum CollectorState { Starting, Running, Unavailable, Stopped }
 pub struct CollectorStatus { pub state: CollectorState, pub containers: usize, pub lines_sent: u64, pub lines_dropped_rate_limit: u64, pub last_error: Option<String> }
 
-/// POSTs batches to {api_url}/api/logs/batch with X-API-Key. Retries 5xx and
-/// network errors with backoff (blocking the caller: backpressure); 4xx gives Rejected.
+/// POSTs batches to {api_url}/api/logs/batch with X-API-Key. Retries 5xx, 408, 429
+/// and network errors with backoff, honouring Retry-After (blocking the caller:
+/// backpressure); after the last attempt (default 6, 500 ms doubling to 10 s) it
+/// returns Unavailable and the collector retries the same batch later. Other 4xx
+/// give Rejected. Batches over 1000 entries or 1 MiB go out as several requests.
 pub struct HttpSink { /* reqwest client */ }
-impl HttpSink { pub fn new(api_url: &str, api_key: Option<String>) -> Self; }
+impl HttpSink {
+    pub fn new(api_url: &str, api_key: Option<String>) -> Self;
+    pub fn with_retry(self, max_attempts: u32, initial: Duration, max: Duration) -> Self;
+}
 impl LogSink for HttpSink {}
 
 pub fn detect_level(line: &str) -> Option<LogLevel>;
@@ -1107,20 +1113,20 @@ pub fn detect_level(line: &str) -> Option<LogLevel>;
 ### 8.2 Behaviour
 
 - **Read-only use.** The collector only calls GET endpoints: `/version`, `/containers/json`, `/containers/{id}/json`, `/containers/{id}/logs`, `/events`. A test fails if any other method is sent. Note: mounting the socket with `:ro` does not make the API read-only; real enforcement needs a socket proxy (section 10.3).
-- **Discovery.** Subscribe to `/events` (filters `type=container`, `event=start|die|destroy`) first, then list running containers, so no container starting in between is missed. One follower task per container id.
+- **Discovery.** Subscribe to `/events` (filters `type=container`, `event=start|die|destroy`) first, then list running containers, so no container starting in between is missed. bollard sends a stream request only when it is first polled, so the subscription also passes `since = now - 1 s`, which makes Docker replay anything that happened while the list was read; a container seen both ways is started once. One follower task per container id. After `die`, the follower gets up to 2 s to read the last lines (Docker ends the stream itself) before it is stopped.
 - **Following.** `logs(id, follow=true, stdout=true, stderr=true, timestamps=true, since=S)`. bollard yields `StdOut`/`StdErr` frames for normal containers and `Console` for TTY containers (`Config.Tty`, from inspect). Frames are not lines: a line can span frames and a frame can hold many lines (verified with a split line in the fake API). The follower buffers per stream until `\n`, cuts lines at `max_line_bytes` (flagging `truncated` in fields), and flushes a partial line when the stream ends.
 - **Timestamps.** Each line starts with Docker's RFC 3339 nanosecond timestamp (verified on the real daemon); it becomes `LogEntry.timestamp` and is stripped from the message.
-- **Checkpoints.** `since` is whole seconds (`bollard` `LogsOptions.since: i32`, Appendix A.6). State per container: `last_ts_ns` of the last line handed to the sink. On resume: `since = floor(last_ts_ns / 1e9)`, and lines with `ts_ns <= last_ts_ns` are dropped, so there are no duplicates and no gaps. A container without a checkpoint starts at `max(StartedAt, now - backfill)`. State is written atomically (temp file, fsync, rename) every 5 s when changed and on shutdown; entries for containers that no longer exist are removed at startup (list with `all=true`) and on `destroy`.
+- **Checkpoints.** `since` is whole seconds (`bollard` `LogsOptions.since: i32`, Appendix A.6). State per container: `last_ts_ns` of the last line handed to the sink. On resume: `since = floor(last_ts_ns / 1e9)`, and lines with `ts_ns <= last_ts_ns` are dropped, so there are no duplicates and no gaps. A container without a checkpoint starts at `max(StartedAt, now - backfill)`. State is written atomically (temp file, fsync, rename, fsync of the folder) every 5 s when changed, whenever a follower stops, and on shutdown; entries for containers that no longer exist are removed at startup (list with `all=true`) and on `destroy`.
   File format: `{"version":1,"containers":{"<id>":{"last_ts_ns":1765879200123456789}}}`.
 - **Loss window.** In Lite the checkpoint means "queued", not "stored": a crash loses at most the queue content (10,000 lines). A clean shutdown loses nothing.
 - **Service name.** Label `stratum.service`, else `com.docker.compose.service`, else the container name without the leading `/`.
 - **Opt out / opt in.** `stratum.ignore=true` skips a container. In `labeled` mode only `stratum.collect=true` containers are read.
-- **Self-exclusion.** Own container id from `/proc/self/mountinfo` (the `/var/lib/docker/containers/<64 hex>/` path, which works on cgroup v1 and v2), else `HOSTNAME` as an id prefix, else `STRATUM_SELF_CONTAINER`. The Compose files also put `stratum.ignore=true` on Stratum's own services.
-- **Level.** `detect_level` in order: a JSON object with a `level`, `severity`, `lvl` or `log.level` string; logfmt `level=...`; a level word (the same words `LogLevel::from_str` accepts, `crates/logai-core/src/lib.rs:27-37`) as the first token, optionally in `[...]`; else `None`, stored as Info. stderr alone does not mean error.
-- **Message and fields.** The message is the full line (JSON lines are kept whole so error details stay searchable). Fields: `container` (name) and `stream` (`stdout`/`stderr`/`tty`).
-- **Rate limit.** Token bucket per container (`rate_per_sec`, `burst`). Dropped lines are counted, and once a minute per container one Warn entry is emitted: `stratum: dropped N lines from <service> (rate limit)`.
+- **Self-exclusion.** Own container id from `/proc/self/mountinfo`: the `containers/<64 hex>/` component of the mount whose mount point is `/etc/hostname`, `/etc/hosts` or `/etc/resolv.conf` (works on cgroup v1 and v2, with a moved Docker data-root, and for Podman's `overlay-containers/<id>/`). Only those three mount points count: a process on the host also sees `.../containers/<id>/mounts/shm` of other containers. Else `HOSTNAME` as an id prefix when it is 12 or more hex characters. `STRATUM_SELF_CONTAINER` (`CollectorConfig::self_container_id`) is excluded in addition to the detected id, not instead of it. The Compose files also put `stratum.ignore=true` on Stratum's own services.
+- **Level.** `detect_level` in order: a JSON object with a `level`, `severity`, `lvl` or `log.level` string (also nested `{"log":{"level":..}}`, and pino/bunyan numbers 10 to 60); logfmt `level=...`; a level word (the same words `LogLevel::from_str` accepts, `crates/logai-core/src/lib.rs:27-37`) as the first token, optionally in `[...]`; else `None`, stored as Info. stderr alone does not mean error.
+- **Message and fields.** The message is the full line (JSON lines are kept whole so error details stay searchable). Fields: `container` (name) and `stream` (`stdout`/`stderr`/`tty`). Blank lines are skipped.
+- **Rate limit.** Token bucket per container (`rate_per_sec`, `burst`; `rate_per_sec = 0` turns it off). Dropped lines are counted, and at most once a minute per container one Warn entry is emitted: `stratum: dropped N lines from <service> (rate limit)` (fields `stream = "stratum"`, `dropped_lines = N`); pending drops are also reported when the stream ends or the collector stops.
 - **Batching.** Up to `batch_max` entries or `batch_linger`, then `sink.send`.
-- **Errors.** Docker unreachable: state `Unavailable`, one warning, retry with backoff up to 60 s, recover when it comes back. A follower error restarts that follower from its checkpoint.
+- **Errors.** Docker unreachable: state `Unavailable`, one warning, retry with backoff up to 60 s, recover when it comes back. A follower error restarts that follower from its checkpoint (backoff 1 s doubling to 30 s). A container whose logging driver cannot be read through the API is skipped until it starts again. Sink `Full`/`Unavailable`: the same batch is retried (500 ms doubling to 30 s) and checkpoints move only after the sink accepts it; `Rejected` drops the batch with an error log; `Closed` stops the collector with `CollectorError::SinkClosed`.
 
 ### 8.3 Feeding Lite and Full
 

@@ -9,6 +9,7 @@ members = [
     "crates/logai-worker",
     "crates/logai-anomaly",
     "crates/logai-rag",
+    "crates/logai-collector",
 ]
 
 [workspace.dependencies]
