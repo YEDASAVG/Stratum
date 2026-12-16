@@ -14,11 +14,18 @@ use crate::models::{
 };
 use crate::state::{AppState, COLLECTION_NAME};
 
+const MAX_SEARCH_LIMIT: u64 = 500;
+
+fn clamp_search_limit(limit: u64) -> u64 {
+    limit.min(MAX_SEARCH_LIMIT)
+}
+
 pub async fn search_logs(
     State(state): State<Arc<AppState>>,
     Query(params): Query<SearchQuery>,
 ) -> Result<Json<Vec<SearchResult>>, (StatusCode, String)> {
-    info!(query = %params.q, limit = params.limit, "Search request");
+    let limit = clamp_search_limit(params.limit);
+    info!(query = %params.q, limit, "Search request");
 
     let query_vector = {
         let mut model = state.model.lock().unwrap();
@@ -63,7 +70,7 @@ pub async fn search_logs(
     };
 
     let mut search_builder =
-        SearchPointsBuilder::new(COLLECTION_NAME, query_vector, params.limit).with_payload(true);
+        SearchPointsBuilder::new(COLLECTION_NAME, query_vector, limit).with_payload(true);
 
     if let Some(f) = filter {
         search_builder = search_builder.filter(f);
@@ -200,4 +207,16 @@ pub async fn ask_logs(
         },
         causal_chain: rag_response.causal_chain.map(CausalChainResponse::from),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_limit_is_clamped() {
+        assert_eq!(clamp_search_limit(5), 5);
+        assert_eq!(clamp_search_limit(500), 500);
+        assert_eq!(clamp_search_limit(u64::MAX), 500);
+    }
 }
