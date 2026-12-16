@@ -39,6 +39,8 @@ const DEFAULT_TIMEOUT_MS = 120_000
 const MAX_TIMEOUT_MS = 300_000
 const MAX_REQUEST_BYTES = 64 * 1024
 const MAX_RESPONSE_BYTES = 10 * 1024 * 1024
+// Statuses that must not carry a body. Building a Response with one throws.
+const NULL_BODY_STATUSES = new Set([204, 205, 304])
 
 // The only API calls the dashboard makes (see src/lib/api.ts).
 // Keys are normalised paths under /api; values are the allowed methods.
@@ -230,9 +232,11 @@ function buildResponseHeaders(incoming: Headers): Headers {
 }
 
 async function proxy(request: NextRequest): Promise<Response> {
-  // Refuse calls made by other websites. Browsers send Sec-Fetch-Site on
-  // every request; "none" means the user typed the URL. Tools like curl
-  // and very old browsers send nothing, which is allowed.
+  // Refuse calls made by other websites. Browsers send Sec-Fetch-Site only
+  // in secure contexts (HTTPS and localhost); "none" means the user typed the
+  // URL. On plain http://ip:3001, and from curl or old browsers, it is
+  // missing and allowed; chat then stays protected by the JSON Content-Type
+  // check below, which a cross-site page cannot send without a preflight.
   const fetchSite = request.headers.get("sec-fetch-site")
   if (fetchSite && fetchSite !== "same-origin" && fetchSite !== "none") {
     return jsonError(403, "Cross-site requests are not allowed")
@@ -304,12 +308,12 @@ async function proxy(request: NextRequest): Promise<Response> {
     })
     // Every API answer is small JSON, so read it in full here, inside the
     // time limit, instead of streaming a body that could stall forever.
-    const data =
-      request.method === "HEAD"
-        ? null
-        : await readLimited(upstream.body, MAX_RESPONSE_BYTES)
-    if (request.method !== "HEAD" && data === null) {
-      throw new ResponseTooLarge()
+    let data: ArrayBuffer | null = null
+    if (request.method === "HEAD" || NULL_BODY_STATUSES.has(upstream.status)) {
+      await upstream.body?.cancel().catch(() => {})
+    } else {
+      data = await readLimited(upstream.body, MAX_RESPONSE_BYTES)
+      if (data === null) throw new ResponseTooLarge()
     }
     return new Response(data, {
       status: upstream.status,
