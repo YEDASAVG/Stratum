@@ -98,6 +98,16 @@ const CLICKHOUSE_RETRYABLE_CODES: &[u32] = &[
     425, // SYSTEM_ERROR
     439, // CANNOT_SCHEDULE_TASK
     999, // KEEPER_EXCEPTION
+    // Setup and environment problems: not caused by the rows sent, and the
+    // same call works once an operator fixes them, so the pipeline must
+    // wait instead of dropping rows.
+    243, // NOT_ENOUGH_SPACE (disk full)
+    516, // AUTHENTICATION_FAILED
+    192, // UNKNOWN_USER
+    194, // REQUIRED_PASSWORD
+    497, // ACCESS_DENIED
+    81,  // UNKNOWN_DATABASE
+    60,  // UNKNOWN_TABLE
 ];
 
 /// The numeric code of a ClickHouse exception message, if it has one.
@@ -120,7 +130,9 @@ pub(crate) fn from_clickhouse(err: clickhouse::error::Error) -> StoreError {
     use clickhouse::error::Error as E;
     let message = chain(&err);
     match &err {
-        E::Network(_) | E::TimedOut | E::Other(_) => unavailable(message),
+        // SchemaMismatch: the table does not match the row type (for
+        // example it was changed by hand). Not caused by the request.
+        E::Network(_) | E::TimedOut | E::Other(_) | E::SchemaMismatch(_) => unavailable(message),
         E::BadResponse(reason) => match clickhouse_code(reason) {
             Some(code) if CLICKHOUSE_RETRYABLE_CODES.contains(&code) => unavailable(message),
             Some(_) => backend(message),
@@ -147,6 +159,10 @@ fn tonic_code_is_retryable(code: tonic::Code) -> bool {
             | Code::Aborted
             | Code::Cancelled
             | Code::Unknown
+            // qdrant-client reports a failed connection ("Failed to connect
+            // to ...") as Internal, and a server-side internal error is not
+            // caused by the request either.
+            | Code::Internal
     )
 }
 
@@ -211,12 +227,16 @@ mod tests {
             "252",
             "503 Service Unavailable",
             "502 Bad Gateway",
+            "Code: 243. DB::Exception: Cannot reserve 1.00 MiB, not enough space",
+            "Code: 516. DB::Exception: default: Authentication failed",
+            "Code: 81. DB::Exception: Database logai does not exist",
+            "Code: 60. DB::Exception: Table logai.logs does not exist",
         ] {
             assert!(bad(retryable).is_retryable(), "{retryable}");
         }
         for rejected in [
             "Code: 62. DB::Exception: Syntax error",
-            "Code: 60. DB::Exception: Table logai.logs does not exist",
+            "Code: 27. DB::Exception: Cannot parse input",
             "400 Bad Request",
         ] {
             assert!(
@@ -228,6 +248,7 @@ mod tests {
         assert!(
             from_clickhouse(E::Network(Box::new(std::io::Error::other("refused")))).is_retryable()
         );
+        assert!(from_clickhouse(E::SchemaMismatch("column level".into())).is_retryable());
         assert!(matches!(
             from_clickhouse(E::NotEnoughData),
             StoreError::Backend(_)
@@ -257,9 +278,15 @@ mod tests {
             Code::Unavailable,
             Code::ResourceExhausted,
             Code::DeadlineExceeded,
+            Code::Internal,
         ] {
             assert!(status(code).is_retryable(), "{code:?}");
         }
+        // What qdrant-client returns when nothing listens on the port.
+        let refused = from_qdrant(E::ResponseError {
+            status: Status::internal("Failed to connect to http://127.0.0.1:1/: transport error"),
+        });
+        assert!(refused.is_retryable(), "{refused}");
         for code in [
             Code::InvalidArgument,
             Code::NotFound,

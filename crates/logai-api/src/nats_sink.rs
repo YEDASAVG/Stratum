@@ -13,7 +13,10 @@ use tracing::debug;
 pub const INGEST_SUBJECT: &str = "logs.ingest";
 
 /// How long a batch may wait for room in the client's send buffer (it fills
-/// while NATS is down) before the API answers 503.
+/// while NATS is down) before the API answers 503. The buffer holds about
+/// 2,048 messages (async-nats default), so with NATS down roughly two full
+/// 1,000-entry batches are still accepted and held in memory before 503s
+/// start; v0.2.0 behaved the same.
 pub const DEFAULT_WAIT: Duration = Duration::from_secs(2);
 
 pub struct NatsSink {

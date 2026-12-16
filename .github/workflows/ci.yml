@@ -34,6 +34,8 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Test
         run: cargo test --workspace
+      - name: Build without the Full backends (as Stratum Lite uses them)
+        run: cargo build -p logai-api -p logai-anomaly --no-default-features
 
   dashboard:
     name: Dashboard (lint, build)
@@ -98,8 +100,12 @@ jobs:
           exit 1
       - name: Conformance suites and v0.2.0 data checks
         # Without the URLs every case would print "skipped" and pass, so
-        # fail if any case was skipped. (The default shell runs with pipefail.)
+        # fail if any case was skipped. An explicit `shell: bash` runs with
+        # -eo pipefail, so a failing cargo test fails the step despite tee
+        # (the default shell has no pipefail).
+        shell: bash
         run: |
+          set -o pipefail
           cargo test -p logai-store-full --tests -- --nocapture 2>&1 | tee test-output.txt
           if grep -q "skipped" test-output.txt; then
             echo "some cases were skipped: the test services were not used" >&2
