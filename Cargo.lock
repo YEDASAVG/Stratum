@@ -2240,12 +2240,30 @@ dependencies = [
 name = "logai-core"
 version = "0.2.0"
 dependencies = [
+ "async-trait",
  "chrono",
  "criterion",
  "regex",
  "serde",
  "serde_json",
+ "thiserror 2.0.18",
  "uuid",
+]
+
+[[package]]
+name = "logai-embed"
+version = "0.2.0"
+dependencies = [
+ "fastembed",
+ "logai-core",
+ "logai-embed",
+ "logai-store",
+ "regex",
+ "thiserror 2.0.18",
+ "tokio",
+ "tracing",
+ "uuid",
+ "xxhash-rust",
 ]
 
 [[package]]
@@ -2264,6 +2282,21 @@ dependencies = [
  "thiserror 2.0.18",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "logai-store"
+version = "0.2.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "logai-core",
+ "logai-store",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.18",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]
@@ -5270,6 +5303,12 @@ name = "writeable"
 version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9edde0db4769d2dc68579893f2306b26c6ecfbe0ef499b013d731b7b9247e0b9"
+
+[[package]]
+name = "xxhash-rust"
+version = "0.8.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "40de123dbb523ebcc00d61ec01840ad192578afc378d859f3429caa38308fad5"
 
 [[package]]
 name = "y4m"

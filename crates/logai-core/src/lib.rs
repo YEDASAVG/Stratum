@@ -1,6 +1,9 @@
 //! Core types for log intelligence system
 //! this crate contains shared data strcture used acrosss all components.
 pub mod parser;
+pub mod sink;
+
+pub use sink::*;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};

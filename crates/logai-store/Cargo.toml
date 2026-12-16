@@ -1,0 +1,25 @@
+[package]
+name = "logai-store"
+version = "0.2.0"
+edition = "2024"
+
+[features]
+# Backend-independent test cases plus the two macros that turn them into tests.
+conformance = ["dep:tokio"]
+# An in-memory LogStore + VectorStore for tests in other crates.
+test-util = []
+
+[dependencies]
+logai-core = { path = "../logai-core" }
+async-trait = "0.1"
+chrono = { version = "0.4", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+uuid = { version = "1", features = ["v4", "serde"] }
+tokio = { version = "1", features = ["full"], optional = true }
+
+[dev-dependencies]
+# Turns on both features for this crate's own tests, so `cargo test` runs the
+# conformance suite against the in-memory store without extra flags.
+logai-store = { path = ".", features = ["conformance", "test-util"] }
+serde_json = "1"

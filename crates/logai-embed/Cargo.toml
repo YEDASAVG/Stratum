@@ -1,0 +1,26 @@
+[package]
+name = "logai-embed"
+version = "0.2.0"
+edition = "2024"
+
+[features]
+# `Embedder::fake()`: deterministic vectors without downloading a model.
+test-util = []
+
+[dependencies]
+logai-core = { path = "../logai-core" }
+# Local embedding model (AllMiniLML6V2, 384 dimensions).
+fastembed = "5"
+regex = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["rt", "sync"] }
+tracing = "0.1"
+uuid = { version = "1", features = ["v4"] }
+# xxh3 hashes the dedup id. Part of the storage format: do not change.
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+
+[dev-dependencies]
+# Turns on `test-util` for this crate's own tests.
+logai-embed = { path = ".", features = ["test-util"] }
+logai-store = { path = "../logai-store" }
+tokio = { version = "1", features = ["full"] }
