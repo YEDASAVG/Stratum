@@ -60,9 +60,15 @@ services:
   # model once: docker compose exec ollama ollama pull llama3.2:3b
   # Runs on CPU. For an NVIDIA GPU add the docker-compose.gpu.yml override.
   ollama:
-    image: ollama/ollama:${OLLAMA_VERSION:-0.40.22}
+    # Not named OLLAMA_VERSION, which Ollama's own install script reads.
+    image: ollama/ollama:${STRATUM_OLLAMA_IMAGE_TAG:-0.40.22}
     profiles:
       - ollama
+    # Host-only port for running the API outside Docker (./dev.sh), which
+    # uses OLLAMA_URL=http://localhost:11435. 11435 avoids clashing with an
+    # Ollama installed on the host, which uses 11434.
+    ports:
+      - "127.0.0.1:11435:11434"
     volumes:
       - ollama_data:/root/.ollama  # Downloaded models survive restarts
     healthcheck:
@@ -94,14 +100,18 @@ services:
       - NATS_URL=nats:4222
       - QDRANT_URL=http://qdrant:6334
       - CLICKHOUSE_URL=http://clickhouse:8123
-      # Local Ollama by default. Set LLM_PROVIDER=groq (and GROQ_API_KEY)
-      # for the optional Groq cloud API.
-      - LLM_PROVIDER=${LLM_PROVIDER:-ollama}
+      # Empty means Ollama, the API's default. Passed through as-is so the
+      # API can warn when an older .env has a Groq key but no LLM_PROVIDER.
+      # Set LLM_PROVIDER=groq (and GROQ_API_KEY) for the optional Groq cloud API.
+      - LLM_PROVIDER=${LLM_PROVIDER:-}
       # Ollama on the host by default. The bundled container uses
       # http://ollama:11434 instead.
       - OLLAMA_URL=${OLLAMA_URL:-http://host.docker.internal:11434}
       - OLLAMA_MODEL=${OLLAMA_MODEL:-llama3.2:3b}
       - OLLAMA_NUM_CTX=${OLLAMA_NUM_CTX:-8192}
+      # Keep at or below API_PROXY_TIMEOUT_MS / 1000 (dashboard timeout).
+      - OLLAMA_TIMEOUT_SECS=${OLLAMA_TIMEOUT_SECS:-300}
+      - OLLAMA_KEEP_ALIVE=${OLLAMA_KEEP_ALIVE:-30m}
       - GROQ_API_KEY=${GROQ_API_KEY:-}
       - GROQ_MODEL=${GROQ_MODEL:-openai/gpt-oss-20b}
       - LOGAI_MAX_CONTEXT_LOGS=${LOGAI_MAX_CONTEXT_LOGS:-25}
@@ -117,12 +127,11 @@ services:
         condition: service_healthy
       qdrant:
         condition: service_healthy
-      # Waits for the bundled Ollama when the "ollama" profile is on, and is
-      # ignored otherwise. The API also starts fine if Ollama is down: it
-      # logs a hint and chat answers with HTTP 503 until Ollama is back.
-      ollama:
-        condition: service_healthy
-        required: false
+      # No depends_on for the bundled ollama service on purpose: an optional
+      # dependency needs Docker Compose 2.20 or newer, and the API does not
+      # need Ollama to start. It checks Ollama in the background (retrying
+      # for about 30 seconds) and chat answers with HTTP 503 and a hint
+      # until Ollama is ready.
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:3000/health"]
       interval: 10s

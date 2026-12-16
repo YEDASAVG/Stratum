@@ -34,7 +34,7 @@ pub trait LlmClient: Send + Sync {
     fn provider(&self) -> &str;
 }
 
-/// LLM Provider type. Ollama (local, offline) is the default; Groq is the
+/// LLM Provider type. Ollama (runs locally) is the default; Groq is the
 /// opt-in cloud provider.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub enum LlmProvider {
@@ -65,6 +65,17 @@ impl LlmProvider {
     pub fn from_env() -> Self {
         let value = std::env::var("LLM_PROVIDER").ok();
         Self::parse_env_value(value.as_deref())
+    }
+
+    /// True when `LLM_PROVIDER` was left unset (so Ollama is used by default)
+    /// while a real-looking Groq key is configured. That is an install from
+    /// before Ollama became the default, which silently switched provider.
+    pub fn defaulted_despite_groq_key(provider_env: Option<&str>, groq_key: Option<&str>) -> bool {
+        let provider_unset = provider_env.is_none_or(|v| v.trim().is_empty());
+        let key_looks_real = groq_key
+            .map(str::trim)
+            .is_some_and(|k| k.starts_with("gsk_") && k != "gsk_your_api_key_here");
+        provider_unset && key_looks_real
     }
 
     pub fn as_str(&self) -> &'static str {
@@ -168,6 +179,18 @@ mod tests {
         );
         assert_eq!(LlmProvider::parse_env_value(None), LlmProvider::Ollama);
         assert_eq!(LlmProvider::default(), LlmProvider::Ollama);
+    }
+
+    #[test]
+    fn test_defaulted_despite_groq_key() {
+        let f = LlmProvider::defaulted_despite_groq_key;
+        assert!(f(None, Some("gsk_abc")));
+        assert!(f(Some("  "), Some("gsk_abc")));
+        assert!(!f(Some("ollama"), Some("gsk_abc")));
+        assert!(!f(Some("groq"), Some("gsk_abc")));
+        assert!(!f(None, None));
+        assert!(!f(None, Some("")));
+        assert!(!f(None, Some("gsk_your_api_key_here")));
     }
 
     #[tokio::test]

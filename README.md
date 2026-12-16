@@ -63,8 +63,8 @@ in OrderProcessor.java line 234.
 ## 🚀 One-Command Setup
 
 ### Prerequisites
-- [Docker](https://docs.docker.com/get-docker/) installed
-- That's all. Stratum runs its AI model locally with [Ollama](https://ollama.com), fully offline and with no API key. Use the Ollama you already have, or let setup run Ollama in a Docker container for you.
+- [Docker](https://docs.docker.com/get-docker/) installed, with the Compose plugin (`docker compose`)
+- That's all. Stratum runs its AI model locally with [Ollama](https://ollama.com), with no API key. After the first download of the images and the model, it works offline. Use the Ollama you already have, or let setup run Ollama in a Docker container for you.
 - Optional: a free [Groq API key](https://console.groq.com) if you prefer a fast cloud model
 
 ### Let's Go!
@@ -451,13 +451,14 @@ No host setting is needed. Open `http://your-server:3001` from any machine and t
 - Set `DASHBOARD_ALLOWED_HOSTS` to the names you open the dashboard with (for example `DASHBOARD_ALLOWED_HOSTS=stratum.lan,192.168.1.100:3001`). Requests for any other host name get a 403, which blocks DNS rebinding attacks. An entry without a port matches any port. Leave it empty to allow all; the dashboard logs a warning if `LOGAI_API_KEY` is set and this list is empty.
   - IPv6 addresses must use brackets, for example `[::1]` or `[fd00::5]:3001`.
   - Behind a reverse proxy, the dashboard may see the proxy's internal host name instead of the public one. List whatever Host reaches the dashboard, or configure the proxy to pass the original Host header.
-- Chat waits up to 120 seconds for an answer. Raise `API_PROXY_TIMEOUT_MS` (in milliseconds, maximum 300000) if a slow local model needs longer.
+- Chat waits up to 120 seconds for an answer. Raise `API_PROXY_TIMEOUT_MS` (in milliseconds, up to `300000`) if a slow local model needs longer, and keep `OLLAMA_TIMEOUT_SECS` at or below it (see [Slow answers](#slow-answers-on-cpu)).
 - Advanced: to make the browser call a separate API directly, build the dashboard with `NEXT_PUBLIC_API_URL` set (for example `docker build --build-arg NEXT_PUBLIC_API_URL=https://api.example.com/api ./dashboard`). It is fixed at build time. This mode cannot work with `LOGAI_API_KEY` set, because the browser has no key.
 
-### Option 1: Local AI with Ollama (Default - No Internet)
+### Option 1: Local AI with Ollama (Default - Runs Locally)
 
 Out of the box Stratum uses Ollama with `llama3.2:3b`. Nothing leaves your
-machine and no API key is needed. There are two ways to run Ollama.
+machine and no API key is needed. After the first download of the images and
+the model, it works offline. There are two ways to run Ollama.
 
 **A. Ollama already installed on this machine**
 
@@ -472,7 +473,7 @@ ollama pull llama3.2:3b
 ollama serve
 ```
 
-> **Note:** Use `host.docker.internal` when running in Docker. Use `localhost` only for local development outside Docker. On Linux, Ollama listens on `127.0.0.1` by default, so start it listening on `0.0.0.0` (`OLLAMA_HOST=0.0.0.0 ollama serve`, or set `OLLAMA_HOST=0.0.0.0` in its systemd service) for Docker containers to reach it.
+> **Note:** Use `host.docker.internal` when running in Docker. Use `localhost` only for local development outside Docker. On Linux, Ollama listens on `127.0.0.1` by default, so start it listening on `0.0.0.0` (`OLLAMA_HOST=0.0.0.0 ollama serve`, or set `OLLAMA_HOST=0.0.0.0` in its systemd service) for Docker containers to reach it. `./setup.sh` warns you when it sees Ollama listening on `127.0.0.1` only.
 
 **B. Bundled Ollama container (nothing to install)**
 
@@ -493,6 +494,11 @@ Then start the stack and download the model once (it is kept in the
 docker compose up -d
 docker compose exec ollama ollama pull llama3.2:3b
 ```
+
+The container also listens on `127.0.0.1:11435` (this machine only), for
+running the API outside Docker: `./dev.sh` switches `OLLAMA_URL` to
+`http://localhost:11435` for you; use that URL for other runs outside Docker.
+`STRATUM_OLLAMA_IMAGE_TAG` picks the Ollama image version (default `0.40.22`).
 
 The container runs on CPU. To use an NVIDIA GPU, install the
 [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html)
@@ -518,15 +524,35 @@ GPU, the model needs to fit in GPU memory instead. Stratum asks Ollama for an
 8192-token context so a full chat prompt fits; lower `OLLAMA_NUM_CTX` to save
 memory.
 
-**Checking it works:** when the API starts it checks Ollama once and logs a
-clear hint if Ollama is unreachable or the model is missing
-(`docker compose logs api`). Chat then answers with HTTP 503 and the same hint,
-for example `Run: ollama pull llama3.2:3b`, instead of failing silently.
+**Checking it works:** when the API starts it checks Ollama (retrying for
+about 30 seconds while the container starts) and logs a clear hint if Ollama is
+unreachable or the model is missing (`docker compose logs api`). Chat then
+answers with HTTP 503 and the same hint, for example
+`Run: ollama pull llama3.2:3b`, instead of failing silently. The same goes for
+Ollama running out of memory, crashing, being busy, or `OLLAMA_URL` pointing
+at the wrong path.
+
+#### Slow answers on CPU
+
+- One answer may take up to `OLLAMA_TIMEOUT_SECS` (default 300 seconds). After
+  that chat answers with HTTP 503 and suggests a smaller model, a lower
+  `OLLAMA_NUM_CTX` or a GPU.
+- The dashboard stops waiting sooner, after `API_PROXY_TIMEOUT_MS` (default
+  120000, so 2 minutes). On a slow CPU set `API_PROXY_TIMEOUT_MS=300000` (the
+  useful maximum: Node stops waiting after 300 seconds anyway) and keep
+  `OLLAMA_TIMEOUT_SECS` at or below `API_PROXY_TIMEOUT_MS / 1000`.
+- Stratum asks Ollama to keep the model loaded for 30 minutes after each
+  question (`OLLAMA_KEEP_ALIVE=30m`), so the next question does not wait for
+  it to load again. Use `-1` to keep it loaded, `0` to free the memory at once.
 
 ### Option 2: Cloud LLM (Groq - Optional, Free Tier)
 
 Groq answers faster than a local model on most machines. The trade-off: your
 question and the matching log snippets are sent to Groq.
+
+> **Upgrading from 0.1?** Groq used to be the default. If your `.env` has a
+> `GROQ_API_KEY` but no `LLM_PROVIDER` line, Stratum now uses Ollama (setup and
+> the API log a warning). Add `LLM_PROVIDER=groq` to keep using Groq.
 
 ```bash
 LLM_PROVIDER=groq
@@ -577,7 +603,7 @@ TYPESAFE_API_KEY=ts_your_key_here
 ```
 
 Leave it blank and everything falls back to the keyword rules, so the
-fully-offline Ollama setup is unaffected.
+local Ollama setup is unaffected.
 
 Compare the two paths on your own queries:
 
@@ -627,7 +653,7 @@ RUST_LOG=info cargo run -p logai-anomaly --bin anomaly-runner
 ### "Do I need to pay for anything?"
 
 **Nope!**
-- **Default:** Ollama runs the AI model on your own machine, 100% free and offline (no API key needed)
+- **Default:** Ollama runs the AI model on your own machine, 100% free (no API key needed, and it works offline after the first download)
 - **Optional:** Groq API has a generous free tier (enough for personal use)
 - All infrastructure runs locally in Docker
 

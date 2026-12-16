@@ -5,12 +5,14 @@ use crate::groq_client::GroqClient;
 use crate::jev_client::JevClient;
 use crate::llm_client::{LlmClient, LlmError, LlmProvider, UnavailableClient};
 use crate::ollama_client::{
-    num_ctx_from_env, OllamaClient, DEFAULT_OLLAMA_MODEL, DEFAULT_OLLAMA_NUM_CTX,
-    DEFAULT_OLLAMA_URL,
+    keep_alive_from_env, num_ctx_from_env, redact_url, timeout_from_env, OllamaClient,
+    DEFAULT_OLLAMA_KEEP_ALIVE, DEFAULT_OLLAMA_MODEL, DEFAULT_OLLAMA_NUM_CTX,
+    DEFAULT_OLLAMA_TIMEOUT_SECS, DEFAULT_OLLAMA_URL,
 };
 use crate::query_analyzer::{AnalyzedQuery, QueryAnalyzer, QueryIntent};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+use std::time::Duration;
 use thiserror::Error;
 
 #[derive(Error, Debug)]
@@ -48,6 +50,10 @@ pub struct RagConfig {
     pub ollama_model: String,
     pub ollama_url: String,
     pub ollama_num_ctx: u32,
+    /// Longest one Ollama answer may take before chat returns 503.
+    pub ollama_timeout: Duration,
+    /// Sent to Ollama as `keep_alive`, for example "30m".
+    pub ollama_keep_alive: String,
     pub max_context_logs: usize,
 }
 
@@ -59,6 +65,8 @@ impl Default for RagConfig {
             ollama_model: DEFAULT_OLLAMA_MODEL.to_string(),
             ollama_url: DEFAULT_OLLAMA_URL.to_string(),
             ollama_num_ctx: DEFAULT_OLLAMA_NUM_CTX,
+            ollama_timeout: Duration::from_secs(DEFAULT_OLLAMA_TIMEOUT_SECS),
+            ollama_keep_alive: DEFAULT_OLLAMA_KEEP_ALIVE.to_string(),
             max_context_logs: 10,
         }
     }
@@ -74,6 +82,8 @@ impl RagConfig {
     /// - OLLAMA_URL: Ollama base URL (default: "http://localhost:11434")
     /// - OLLAMA_MODEL: Ollama model name (default: "llama3.2:3b")
     /// - OLLAMA_NUM_CTX: Ollama context window in tokens (default: 8192)
+    /// - OLLAMA_TIMEOUT_SECS: Longest one Ollama answer may take (default: 300)
+    /// - OLLAMA_KEEP_ALIVE: How long Ollama keeps the model loaded (default: "30m")
     /// - LOGAI_MAX_CONTEXT_LOGS: Max logs in context (default: 10)
     pub fn from_env() -> Self {
         let provider = LlmProvider::from_env();
@@ -103,6 +113,8 @@ impl RagConfig {
             ollama_model,
             ollama_url,
             ollama_num_ctx: num_ctx_from_env(),
+            ollama_timeout: timeout_from_env(),
+            ollama_keep_alive: keep_alive_from_env(),
             max_context_logs,
         }
     }
@@ -153,15 +165,21 @@ impl RagEngine {
                 tracing::info!(
                     provider = "ollama",
                     model = %config.ollama_model,
-                    url = %config.ollama_url,
+                    url = %redact_url(&config.ollama_url),
                     num_ctx = config.ollama_num_ctx,
+                    timeout_secs = config.ollama_timeout.as_secs(),
+                    keep_alive = %config.ollama_keep_alive,
                     "Using Ollama LLM"
                 );
-                Arc::new(OllamaClient::with_num_ctx(
-                    &config.ollama_url,
-                    &config.ollama_model,
-                    config.ollama_num_ctx,
-                ))
+                Arc::new(
+                    OllamaClient::with_num_ctx(
+                        &config.ollama_url,
+                        &config.ollama_model,
+                        config.ollama_num_ctx,
+                    )
+                    .with_timeout(config.ollama_timeout)
+                    .with_keep_alive(&config.ollama_keep_alive),
+                )
             }
             LlmProvider::Groq => match GroqClient::from_env(&config.groq_model) {
                 Ok(c) => {

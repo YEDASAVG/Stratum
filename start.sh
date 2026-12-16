@@ -89,6 +89,15 @@ check_prereqs() {
     if [ -z "$provider" ]; then
         provider=$(normalize_str "$(read_env_var "LLM_PROVIDER" .env)")
     fi
+    if [ -z "$provider" ]; then
+        # Before 0.2 the default was Groq. Warn instead of switching silently.
+        local old_groq_key
+        old_groq_key="${GROQ_API_KEY:-$(read_env_var "GROQ_API_KEY" .env)}"
+        if [[ "$old_groq_key" == gsk_* && "$old_groq_key" != "gsk_your_api_key_here" ]]; then
+            echo -e "${YELLOW}! LLM_PROVIDER is not set, so Stratum now uses Ollama (the new default).${NC}"
+            echo -e "${YELLOW}  Your .env has a GROQ_API_KEY. To keep using Groq, add LLM_PROVIDER=groq to .env.${NC}"
+        fi
+    fi
     provider="${provider:-ollama}"
 
     case "$provider" in
@@ -101,7 +110,17 @@ check_prereqs() {
             profiles="${COMPOSE_PROFILES:-$(read_env_var "COMPOSE_PROFILES" .env)}"
             case ",$(printf '%s' "$profiles" | tr -d '[:space:]')," in
                 *,ollama,*)
-                    echo -e "${GREEN}✓${NC} Using the bundled Ollama container"
+                    # This script runs the API on this machine (./dev.sh), where the
+                    # Compose name "ollama" does not resolve.
+                    local ollama_url_host
+                    ollama_url_host=$(printf '%s' "${ollama_config_url%/}" | sed -E 's#^https?://##; s#^[^@/]*@##; s#[:/].*$##')
+                    if [ "$ollama_url_host" = "ollama" ]; then
+                        echo -e "${YELLOW}! Bundled Ollama container: OLLAMA_URL=${ollama_config_url} only works inside Docker.${NC}"
+                        echo -e "  ./dev.sh runs the API on this machine and switches to http://localhost:11435"
+                        echo -e "  (the container's host-only port) for you. Use that URL for other runs outside Docker."
+                    else
+                        echo -e "${GREEN}✓${NC} Using the bundled Ollama container"
+                    fi
                     echo -e "  First run only, download the model: docker compose exec ollama ollama pull ${ollama_model}"
                     ;;
                 *)

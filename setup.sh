@@ -55,6 +55,34 @@ ollama_model_with_tag() {
     esac
 }
 
+# Linux only: true when something listens on the port, but only on loopback
+# (127.x or ::1), so Docker containers cannot reach it
+listens_only_on_loopback() {
+    local port="$1"
+    [ "$(uname -s 2> /dev/null)" = "Linux" ] || return 1
+    command -v ss > /dev/null 2>&1 || return 1
+    local addrs
+    addrs=$(ss -ltn 2> /dev/null | awk 'NR > 1 {print $4}' | grep -E ":${port}\$" || true)
+    [ -n "$addrs" ] || return 1
+    if printf '%s\n' "$addrs" | grep -qvE "^(127\.[0-9.]+|\[::1\])(%[[:alnum:]]+)?:${port}\$"; then
+        return 1
+    fi
+    return 0
+}
+
+warn_loopback_only() {
+    local port="$1"
+    echo ""
+    echo -e "${RED}${BOLD}! Ollama on this machine only listens on 127.0.0.1:${port}.${NC}"
+    echo -e "${RED}  Docker containers, including the Stratum API, cannot reach it, so chat will not work.${NC}"
+    echo -e "  Fix it by making Ollama listen on all interfaces (this also exposes it to your network, so firewall port ${port}):"
+    echo -e "    sudo systemctl edit ollama      # add: [Service] Environment=\"OLLAMA_HOST=0.0.0.0\""
+    echo -e "    sudo systemctl restart ollama"
+    echo -e "  Or run it by hand: OLLAMA_HOST=0.0.0.0 ollama serve"
+    echo -e "  Or use the bundled Ollama container instead (option 2)."
+    echo ""
+}
+
 # True when a comma-separated COMPOSE_PROFILES value includes "ollama"
 profiles_include_ollama() {
     case ",$(printf '%s' "${1:-}" | tr -d '[:space:]')," in
@@ -105,6 +133,8 @@ ensure_bundled_model() {
 
     if "${pull_cmd[@]}"; then
         echo -e "${GREEN}✓${NC} Model ${model} downloaded"
+        echo -e "  The API checked Ollama at startup, before the download finished, so its log may say"
+        echo -e "  the model is not installed. You can ignore that line: chat uses the model now."
     else
         echo -e "${YELLOW}! The model download did not finish.${NC}"
         echo -e "  Stratum is running, but chat will reply with a setup hint until the model is there."
@@ -192,12 +222,17 @@ if [ ! -f .env ]; then
         DEFAULT_CHOICE="2"
         if curl -sf --max-time 2 "http://localhost:11434/api/tags" > /dev/null 2>&1; then
             DEFAULT_CHOICE="1"
+            if listens_only_on_loopback 11434; then
+                warn_loopback_only 11434
+                LOOPBACK_WARNED="1"
+            fi
         fi
         echo ""
         echo -e "${YELLOW}${BOLD}Choose where Stratum's AI model runs:${NC}"
-        echo -e "   1) ${CYAN}Ollama on this machine${NC}  (already installed, fully offline)"
-        echo -e "   2) ${CYAN}Ollama in Docker${NC}        (bundled container, fully offline, downloads a ~2 GB model)"
+        echo -e "   1) ${CYAN}Ollama on this machine${NC}  (already installed, runs locally)"
+        echo -e "   2) ${CYAN}Ollama in Docker${NC}        (bundled container, runs locally, downloads a ~2 GB model once)"
         echo -e "   3) ${CYAN}Groq cloud${NC}              (optional, fast, free API key, sends log snippets to Groq)"
+        echo -e "   With Ollama, nothing leaves your machine. After the first download of images and the model, it works offline."
         echo ""
         if ! read -r -p "   Select [1/2/3] (default: ${DEFAULT_CHOICE}): " PROVIDER_CHOICE; then
             abort_eof
@@ -293,6 +328,14 @@ ACTIVE_PROVIDER=$(normalize_str "${LLM_PROVIDER:-}")
 if [ -z "$ACTIVE_PROVIDER" ]; then
     ACTIVE_PROVIDER=$(normalize_str "$(read_env_var "LLM_PROVIDER" .env)")
 fi
+if [ -z "$ACTIVE_PROVIDER" ]; then
+    # Before 0.2 the default was Groq. Warn instead of switching silently.
+    OLD_GROQ_KEY="${GROQ_API_KEY:-$(read_env_var "GROQ_API_KEY" .env)}"
+    if [[ "$OLD_GROQ_KEY" == gsk_* && "$OLD_GROQ_KEY" != "gsk_your_api_key_here" ]]; then
+        echo -e "${YELLOW}${BOLD}! LLM_PROVIDER is not set, so Stratum now uses Ollama (the new default).${NC}"
+        echo -e "${YELLOW}  Your .env has a GROQ_API_KEY. To keep using Groq, add LLM_PROVIDER=groq to .env.${NC}"
+    fi
+fi
 ACTIVE_PROVIDER="${ACTIVE_PROVIDER:-ollama}"
 
 BUNDLED_OLLAMA=""
@@ -322,6 +365,15 @@ case "$ACTIVE_PROVIDER" in
             OLLAMA_CHECK_URL=$(ollama_host_check_url "${OLLAMA_CONFIG_URL:-http://localhost:11434}")
             if OLLAMA_TAGS=$(curl -sf --max-time 3 "${OLLAMA_CHECK_URL}/api/tags" 2> /dev/null); then
                 echo -e "${GREEN}✓${NC} Ollama reachable at ${OLLAMA_CHECK_URL}"
+                OLLAMA_CHECK_HOST=$(printf '%s' "$OLLAMA_CHECK_URL" | sed -E 's#^https?://##; s#^[^@/]*@##; s#[:/].*$##')
+                OLLAMA_CHECK_PORT=$(printf '%s' "$OLLAMA_CHECK_URL" | sed -E 's#^https?://##; s#^[^@/]*@##; s#/.*$##' | sed -nE 's#.*:([0-9]+)$#\1#p')
+                case "$OLLAMA_CHECK_HOST" in
+                    localhost|127.0.0.1)
+                        if [ -z "${LOOPBACK_WARNED:-}" ] && listens_only_on_loopback "${OLLAMA_CHECK_PORT:-11434}"; then
+                            warn_loopback_only "${OLLAMA_CHECK_PORT:-11434}"
+                        fi
+                        ;;
+                esac
                 WANTED_MODEL=$(ollama_model_with_tag "$ACTIVE_OLLAMA_MODEL")
                 if printf '%s' "$OLLAMA_TAGS" | tr -d '[:space:]' | grep -qiF "\"name\":\"${WANTED_MODEL}\""; then
                     echo -e "${GREEN}✓${NC} Model ${ACTIVE_OLLAMA_MODEL} is installed"

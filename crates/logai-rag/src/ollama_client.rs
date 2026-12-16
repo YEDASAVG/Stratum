@@ -16,17 +16,31 @@ pub const DEFAULT_OLLAMA_MODEL: &str = "llama3.2:3b";
 /// a prompt that does not fit. 8192 tokens costs llama3.2:3b about 1 GB of
 /// extra RAM.
 pub const DEFAULT_OLLAMA_NUM_CTX: u32 = 8192;
+/// Longest one answer may take. Matches the most the dashboard proxy can
+/// wait (API_PROXY_TIMEOUT_MS up to 300000), so a stalled Ollama can never
+/// hang a chat request forever.
+pub const DEFAULT_OLLAMA_TIMEOUT_SECS: u64 = 300;
+/// How long Ollama keeps the model in memory after a request. Its own
+/// default is 5 minutes, which makes the first question after a short break
+/// wait for the model to load again.
+pub const DEFAULT_OLLAMA_KEEP_ALIVE: &str = "30m";
 
-/// How long to wait for a TCP connection. Generation itself can take a
-/// while on CPU, so there is no overall request timeout here.
+/// How long to wait for a TCP connection.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+const SMALLER_MODEL_HINT: &str = "Try a smaller model (for example OLLAMA_MODEL=llama3.2:1b), \
+     a lower OLLAMA_NUM_CTX (for example 4096), or a GPU.";
 
 #[derive(Debug, Clone)]
 pub struct OllamaClient {
     client: Client,
     base_url: String,
+    /// `base_url` without any user:password, safe for logs and messages.
+    display_url: String,
     model: String,
     num_ctx: u32,
+    timeout: Duration,
+    keep_alive: serde_json::Value,
 }
 
 #[derive(Serialize)]
@@ -34,6 +48,7 @@ struct GenerateRequest<'a> {
     model: &'a str,
     prompt: &'a str,
     stream: bool,
+    keep_alive: &'a serde_json::Value,
     options: GenerateOptions,
 }
 
@@ -47,6 +62,11 @@ struct GenerateOptions {
 #[derive(Deserialize)]
 struct GenerateResponse {
     response: String,
+}
+
+#[derive(Deserialize)]
+struct ErrorResponse {
+    error: String,
 }
 
 #[derive(Deserialize)]
@@ -96,8 +116,22 @@ impl OllamaStatus {
     }
 }
 
+/// Drop any `user:password@` from a URL so it can be logged or shown.
+pub fn redact_url(url: &str) -> String {
+    let (scheme, rest) = match url.find("://") {
+        Some(i) => (&url[..i + 3], &url[i + 3..]),
+        None => ("", url),
+    };
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    match rest[..authority_end].rfind('@') {
+        Some(at) => format!("{scheme}{}", &rest[at + 1..]),
+        None => url.to_string(),
+    }
+}
+
 /// Setup hint for when Ollama cannot be reached.
 pub fn unreachable_message(url: &str, error: &str) -> String {
+    let url = redact_url(url);
     format!(
         "Cannot reach Ollama at {url} ({error}). Start Ollama with `ollama serve`, \
          or use the bundled container: set COMPOSE_PROFILES=ollama and \
@@ -122,6 +156,70 @@ pub fn model_missing_message(model: &str, similar: &[String]) -> String {
     msg
 }
 
+fn timeout_message(timeout: Duration) -> String {
+    format!(
+        "Ollama did not finish answering within {} seconds. {SMALLER_MODEL_HINT} \
+         You can also raise OLLAMA_TIMEOUT_SECS, keeping it at or below \
+         API_PROXY_TIMEOUT_MS / 1000 so the dashboard waits long enough.",
+        timeout.as_secs()
+    )
+}
+
+fn crashed_message(url: &str, detail: &str) -> String {
+    format!(
+        "Ollama at {} stopped answering in the middle of a request ({detail}). It may have \
+         crashed or run out of memory; check `docker compose logs ollama` or the Ollama \
+         server log. {SMALLER_MODEL_HINT}",
+        redact_url(url)
+    )
+}
+
+/// Turn a non-success answer from `/api/generate` into an error. Problems
+/// the user can fix (model missing, wrong URL, out of memory, busy, crashed)
+/// become `Unavailable` (HTTP 503 with a hint); anything else stays an
+/// `ApiError` (HTTP 500).
+pub fn classify_generate_error(status: u16, body: &str, model: &str, url: &str) -> LlmError {
+    let detail = serde_json::from_str::<ErrorResponse>(body)
+        .map(|e| e.error)
+        .unwrap_or_else(|_| body.trim().chars().take(300).collect());
+    let lower = detail.to_ascii_lowercase();
+    let url = redact_url(url);
+
+    if lower.contains("not found") && lower.contains("model") {
+        return LlmError::Unavailable(model_missing_message(model, &[]));
+    }
+    if status == 404 {
+        return LlmError::Unavailable(format!(
+            "{url}/api/generate answered 404 Not Found. Check OLLAMA_URL: it should be the \
+             server address only, such as http://localhost:11434, without /api at the end."
+        ));
+    }
+    if lower.contains("memory") {
+        return LlmError::Unavailable(format!(
+            "Ollama does not have enough memory to run '{model}' ({detail}). {SMALLER_MODEL_HINT}"
+        ));
+    }
+    if status == 503 || lower.contains("busy") {
+        return LlmError::Unavailable(format!(
+            "Ollama is busy with other requests ({detail}). Try again in a moment."
+        ));
+    }
+    if lower.contains("does not support") {
+        return LlmError::Unavailable(format!(
+            "The model '{model}' cannot answer chat prompts ({detail}). Set OLLAMA_MODEL to a \
+             chat model such as llama3.2:3b."
+        ));
+    }
+    if lower.contains("runner")
+        || lower.contains("terminated")
+        || lower.contains("signal: killed")
+        || lower.contains("exit status")
+    {
+        return LlmError::Unavailable(crashed_message(&url, &detail));
+    }
+    LlmError::ApiError(format!("Ollama returned HTTP {status}: {detail}"))
+}
+
 /// Parse the body of `GET /api/tags` into model names.
 pub fn parse_tags(body: &str) -> Result<Vec<String>, String> {
     serde_json::from_str::<TagsResponse>(body)
@@ -130,10 +228,15 @@ pub fn parse_tags(body: &str) -> Result<Vec<String>, String> {
 }
 
 /// Normalise a model name the way Ollama does: lowercase, the default
-/// registry prefix dropped, and `:latest` added when no tag is given.
+/// registry and `library/` prefixes dropped, and `:latest` added when no
+/// tag is given.
 pub fn normalize_model_name(name: &str) -> String {
     let mut name = name.trim().to_ascii_lowercase();
-    for prefix in ["registry.ollama.ai/library/", "registry.ollama.ai/"] {
+    for prefix in [
+        "registry.ollama.ai/library/",
+        "registry.ollama.ai/",
+        "library/",
+    ] {
         if let Some(rest) = name.strip_prefix(prefix) {
             name = rest.to_string();
             break;
@@ -174,6 +277,20 @@ pub fn find_model(installed: &[String], wanted: &str) -> Result<(), Vec<String>>
     Err(similar)
 }
 
+/// Ollama takes `keep_alive` as a duration string ("30m") or a number of
+/// seconds (-1 keeps the model loaded forever). A bare number is sent as a
+/// number, because Ollama rejects "-1" as a string.
+pub fn keep_alive_value(raw: &str) -> serde_json::Value {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return serde_json::Value::String(DEFAULT_OLLAMA_KEEP_ALIVE.to_string());
+    }
+    match raw.parse::<i64>() {
+        Ok(n) => serde_json::Value::from(n),
+        Err(_) => serde_json::Value::String(raw.to_string()),
+    }
+}
+
 impl OllamaClient {
     pub fn new(base_url: impl Into<String>, model: impl Into<String>) -> Self {
         Self::with_num_ctx(base_url, model, DEFAULT_OLLAMA_NUM_CTX)
@@ -189,28 +306,53 @@ impl OllamaClient {
             .build()
             .unwrap_or_else(|_| Client::new());
         let base_url: String = base_url.into();
+        let base_url = base_url.trim().trim_end_matches('/').to_string();
         Self {
             client,
-            base_url: base_url.trim().trim_end_matches('/').to_string(),
+            display_url: redact_url(&base_url),
+            base_url,
             model: model.into(),
             num_ctx,
+            timeout: Duration::from_secs(DEFAULT_OLLAMA_TIMEOUT_SECS),
+            keep_alive: keep_alive_value(DEFAULT_OLLAMA_KEEP_ALIVE),
         }
+    }
+
+    /// Total time one generate request may take, from connect to the last byte.
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    /// Value sent as `keep_alive`, for example "30m" or "-1".
+    pub fn with_keep_alive(mut self, keep_alive: &str) -> Self {
+        self.keep_alive = keep_alive_value(keep_alive);
+        self
     }
 
     /// Create from environment variables
     /// - OLLAMA_URL: Base URL (default: http://localhost:11434)
     /// - OLLAMA_MODEL: Model name (default: llama3.2:3b)
     /// - OLLAMA_NUM_CTX: Context window in tokens (default: 8192)
+    /// - OLLAMA_TIMEOUT_SECS: Longest one answer may take (default: 300)
+    /// - OLLAMA_KEEP_ALIVE: How long Ollama keeps the model loaded (default: 30m)
     pub fn from_env() -> Result<Self, LlmError> {
         Ok(Self::with_num_ctx(
             env_or("OLLAMA_URL", DEFAULT_OLLAMA_URL),
             env_or("OLLAMA_MODEL", DEFAULT_OLLAMA_MODEL),
             num_ctx_from_env(),
-        ))
+        )
+        .with_timeout(timeout_from_env())
+        .with_keep_alive(&env_or("OLLAMA_KEEP_ALIVE", DEFAULT_OLLAMA_KEEP_ALIVE)))
     }
 
     pub fn base_url(&self) -> &str {
         &self.base_url
+    }
+
+    /// The base URL without any user:password, for logs.
+    pub fn display_url(&self) -> &str {
+        &self.display_url
     }
 
     /// Ask `/api/tags` whether Ollama is up and has the model. Never panics;
@@ -221,14 +363,14 @@ impl OllamaClient {
             Ok(r) => r,
             Err(e) => {
                 return OllamaStatus::Unreachable {
-                    url: self.base_url.clone(),
+                    url: self.display_url.clone(),
                     error: describe_reqwest_error(&e),
                 };
             }
         };
         if !response.status().is_success() {
             return OllamaStatus::BadResponse {
-                url: self.base_url.clone(),
+                url: self.display_url.clone(),
                 error: format!("HTTP {}", response.status()),
             };
         }
@@ -236,7 +378,7 @@ impl OllamaClient {
             Ok(b) => b,
             Err(e) => {
                 return OllamaStatus::BadResponse {
-                    url: self.base_url.clone(),
+                    url: self.display_url.clone(),
                     error: describe_reqwest_error(&e),
                 };
             }
@@ -250,9 +392,30 @@ impl OllamaClient {
                 },
             },
             Err(error) => OllamaStatus::BadResponse {
-                url: self.base_url.clone(),
+                url: self.display_url.clone(),
                 error,
             },
+        }
+    }
+
+    /// Map a transport error (no HTTP status) to a user-facing error.
+    fn transport_error(&self, e: &reqwest::Error) -> LlmError {
+        if e.is_builder() {
+            // A malformed OLLAMA_URL or a bug, not something Ollama did.
+            LlmError::RequestFailed(e.to_string())
+        } else if e.is_connect() {
+            LlmError::Unavailable(unreachable_message(
+                &self.display_url,
+                &describe_reqwest_error(e),
+            ))
+        } else if e.is_timeout() {
+            LlmError::Unavailable(timeout_message(self.timeout))
+        } else {
+            // Connection reset or closed mid-request: Ollama crashed or was killed.
+            LlmError::Unavailable(crashed_message(
+                &self.display_url,
+                &describe_reqwest_error(e),
+            ))
         }
     }
 }
@@ -273,13 +436,36 @@ pub fn num_ctx_from_env() -> u32 {
         .unwrap_or(DEFAULT_OLLAMA_NUM_CTX)
 }
 
+pub fn timeout_from_env() -> Duration {
+    let secs = std::env::var("OLLAMA_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .filter(|n: &u64| *n > 0)
+        .unwrap_or(DEFAULT_OLLAMA_TIMEOUT_SECS);
+    Duration::from_secs(secs)
+}
+
+pub fn keep_alive_from_env() -> String {
+    env_or("OLLAMA_KEEP_ALIVE", DEFAULT_OLLAMA_KEEP_ALIVE)
+}
+
 fn describe_reqwest_error(e: &reqwest::Error) -> String {
     if e.is_timeout() {
         "timed out".to_string()
     } else if e.is_connect() {
         "connection failed".to_string()
     } else {
-        e.to_string()
+        // The innermost cause ("connection reset by peer" and so on). The
+        // top-level text would include the URL, which may hold a password.
+        let mut cause = std::error::Error::source(e);
+        let mut innermost = None;
+        while let Some(c) = cause {
+            innermost = Some(c);
+            cause = c.source();
+        }
+        innermost
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "request failed".to_string())
     }
 }
 
@@ -295,6 +481,7 @@ impl LlmClient for OllamaClient {
                 prompt
             ),
             stream: false,
+            keep_alive: &self.keep_alive,
             options: GenerateOptions {
                 temperature: 0.3,
                 num_predict: 1024,
@@ -305,37 +492,30 @@ impl LlmClient for OllamaClient {
         let response = self
             .client
             .post(&url)
+            .timeout(self.timeout)
             .json(&request)
             .send()
             .await
-            .map_err(|e| {
-                if e.is_connect() || e.is_timeout() {
-                    LlmError::Unavailable(unreachable_message(
-                        &self.base_url,
-                        &describe_reqwest_error(&e),
-                    ))
-                } else {
-                    LlmError::RequestFailed(e.to_string())
-                }
-            })?;
+            .map_err(|e| self.transport_error(&e))?;
 
-        // Ollama answers 404 {"error":"model '...' not found"} when the model
-        // has not been pulled.
-        if response.status() == reqwest::StatusCode::NOT_FOUND {
-            return Err(LlmError::Unavailable(model_missing_message(
-                &self.model,
-                &[],
-            )));
-        }
-
-        if !response.status().is_success() {
-            let error_text = response.text().await.unwrap_or_default();
-            return Err(LlmError::ApiError(error_text));
-        }
-
-        let result: GenerateResponse = response
-            .json()
+        let status = response.status();
+        // Reading the body can fail too: the timeout still applies, and
+        // Ollama can die after sending the headers.
+        let body = response
+            .text()
             .await
+            .map_err(|e| self.transport_error(&e))?;
+
+        if !status.is_success() {
+            return Err(classify_generate_error(
+                status.as_u16(),
+                &body,
+                &self.model,
+                &self.display_url,
+            ));
+        }
+
+        let result: GenerateResponse = serde_json::from_str(&body)
             .map_err(|e| LlmError::ApiError(format!("Failed to parse response: {}", e)))?;
 
         Ok(result.response)
@@ -377,6 +557,8 @@ mod tests {
             normalize_model_name("hf.co/org/model"),
             "hf.co/org/model:latest"
         );
+        assert_eq!(normalize_model_name("library/llama3.2:3b"), "llama3.2:3b");
+        assert_eq!(normalize_model_name("library/mistral"), "mistral:latest");
         // A registry port is not a tag.
         assert_eq!(
             normalize_model_name("myregistry:5000/team/model"),
@@ -573,5 +755,207 @@ mod tests {
         let url = serve_once(http_ok(r#"{"response":"all good","done":true}"#)).await;
         let client = OllamaClient::new(url, "llama3.2:3b");
         assert_eq!(client.generate("hi").await.unwrap(), "all good");
+    }
+
+    fn http_response(status_line: &str, body: &str) -> &'static str {
+        Box::leak(
+            format!(
+                "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .into_boxed_str(),
+        )
+    }
+
+    fn expect_unavailable(result: Result<String, LlmError>) -> String {
+        match result {
+            Err(LlmError::Unavailable(msg)) => msg,
+            other => panic!("expected Unavailable, got {:?}", other.map(|_| ())),
+        }
+    }
+
+    #[test]
+    fn test_redact_url() {
+        assert_eq!(
+            redact_url("http://user:secret@ollama.example.com:11434/x"),
+            "http://ollama.example.com:11434/x"
+        );
+        assert_eq!(redact_url("https://tok@host"), "https://host");
+        assert_eq!(
+            redact_url("http://localhost:11434"),
+            "http://localhost:11434"
+        );
+        // An @ in the path is not userinfo.
+        assert_eq!(redact_url("http://host/a@b"), "http://host/a@b");
+        let client = OllamaClient::new("http://u:p@host:11434", "m");
+        assert_eq!(client.display_url(), "http://host:11434");
+        assert!(!unreachable_message("http://u:p@host:11434", "x").contains("u:p"));
+    }
+
+    #[test]
+    fn test_keep_alive_value() {
+        assert_eq!(keep_alive_value("30m"), serde_json::json!("30m"));
+        assert_eq!(keep_alive_value("-1"), serde_json::json!(-1));
+        assert_eq!(keep_alive_value("600"), serde_json::json!(600));
+        assert_eq!(keep_alive_value(" "), serde_json::json!("30m"));
+    }
+
+    #[test]
+    fn test_classify_generate_error() {
+        let url = "http://user:pw@localhost:11434";
+        let unavailable =
+            |status, body: &str| match classify_generate_error(status, body, "llama3.2:3b", url) {
+                LlmError::Unavailable(msg) => {
+                    assert!(!msg.contains("user:pw"), "{msg}");
+                    Some(msg)
+                }
+                _ => None,
+            };
+
+        // Model missing: only when Ollama says so.
+        let msg = unavailable(404, r#"{"error":"model 'llama3.2:3b' not found"}"#).unwrap();
+        assert!(msg.contains("ollama pull llama3.2:3b"), "{msg}");
+        let msg = unavailable(
+            404,
+            r#"{"error":"model \"llama3.2:3b\" not found, try pulling it first"}"#,
+        )
+        .unwrap();
+        assert!(msg.contains("ollama pull"), "{msg}");
+
+        // A plain 404 means OLLAMA_URL has a wrong path.
+        let msg = unavailable(404, "404 page not found").unwrap();
+        assert!(msg.contains("without /api"), "{msg}");
+        assert!(!msg.contains("ollama pull"), "{msg}");
+
+        let msg = unavailable(
+            500,
+            r#"{"error":"model requires more system memory (5.6 GiB) than is available (3.1 GiB)"}"#,
+        )
+        .unwrap();
+        assert!(
+            msg.contains("OLLAMA_NUM_CTX") && msg.contains("smaller model"),
+            "{msg}"
+        );
+
+        let msg = unavailable(
+            503,
+            r#"{"error":"server busy, please try again.  maximum pending requests exceeded"}"#,
+        )
+        .unwrap();
+        assert!(msg.contains("busy"), "{msg}");
+
+        let msg = unavailable(
+            500,
+            r#"{"error":"llama runner process has terminated: signal: killed"}"#,
+        )
+        .unwrap();
+        assert!(msg.contains("crashed or run out of memory"), "{msg}");
+
+        let msg = unavailable(
+            400,
+            r#"{"error":"\"nomic-embed-text\" does not support generate"}"#,
+        )
+        .unwrap();
+        assert!(msg.contains("chat model"), "{msg}");
+
+        // Anything else is a genuine error and stays a 500.
+        assert!(matches!(
+            classify_generate_error(400, r#"{"error":"invalid options"}"#, "m", url),
+            LlmError::ApiError(_)
+        ));
+        assert!(matches!(
+            classify_generate_error(500, "", "m", url),
+            LlmError::ApiError(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_generate_plain_404_is_wrong_url() {
+        let url = serve_once(http_response("404 Not Found", "404 page not found")).await;
+        let client = OllamaClient::new(format!("{url}/api"), "llama3.2:3b");
+        let msg = expect_unavailable(client.generate("hi").await);
+        assert!(msg.contains("Check OLLAMA_URL"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn test_generate_out_of_memory_is_unavailable() {
+        let url = serve_once(http_response(
+            "500 Internal Server Error",
+            r#"{"error":"model requires more system memory (5.6 GiB) than is available (3.1 GiB)"}"#,
+        ))
+        .await;
+        let client = OllamaClient::new(url, "llama3.1:8b");
+        let msg = expect_unavailable(client.generate("hi").await);
+        assert!(msg.contains("enough memory"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn test_generate_stalled_server_times_out() {
+        // Accepts the connection and never answers.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            drop(socket);
+        });
+        let client = OllamaClient::new(format!("http://{addr}"), "llama3.2:3b")
+            .with_timeout(Duration::from_millis(500));
+        let started = std::time::Instant::now();
+        let msg = expect_unavailable(client.generate("hi").await);
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(msg.contains("did not finish answering"), "{msg}");
+        assert!(msg.contains("API_PROXY_TIMEOUT_MS"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn test_generate_connection_dropped_is_unavailable() {
+        // Reads the request, then closes the socket without answering, like
+        // an Ollama that crashed or was killed by the OOM killer.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 8192];
+            let _ = socket.read(&mut buf).await;
+            drop(socket);
+        });
+        let client = OllamaClient::new(format!("http://u:p@{addr}"), "llama3.2:3b");
+        let msg = expect_unavailable(client.generate("hi").await);
+        assert!(msg.contains("stopped answering"), "{msg}");
+        assert!(!msg.contains("u:p"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn test_generate_sends_keep_alive_and_options() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut buf = [0u8; 8192];
+            // Read until the JSON body is complete.
+            loop {
+                let n = socket.read(&mut buf).await.unwrap();
+                request.extend_from_slice(&buf[..n]);
+                if n == 0 || request.ends_with(b"}") {
+                    break;
+                }
+            }
+            socket
+                .write_all(http_ok(r#"{"response":"ok","done":true}"#).as_bytes())
+                .await
+                .unwrap();
+            String::from_utf8_lossy(&request).to_string()
+        });
+        let client = OllamaClient::with_num_ctx(format!("http://{addr}"), "llama3.2:3b", 4096)
+            .with_keep_alive("-1");
+        assert_eq!(client.generate("hi").await.unwrap(), "ok");
+        let request = server.await.unwrap();
+        let body = &request[request.find("\r\n\r\n").unwrap() + 4..];
+        let json: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert_eq!(json["keep_alive"], serde_json::json!(-1));
+        assert_eq!(json["options"]["num_ctx"], serde_json::json!(4096));
+        assert_eq!(json["stream"], serde_json::json!(false));
     }
 }

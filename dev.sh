@@ -12,6 +12,18 @@ NC='\033[0m'
 cd "$(dirname "$0")"
 export $(grep -v '^#' .env | xargs)
 
+# The API runs on this machine here, not in Docker, so Docker-only Ollama
+# addresses would not resolve. Point them at the host instead.
+case "${OLLAMA_URL:-}" in
+  http://ollama:11434|http://ollama:11434/)
+    export OLLAMA_URL=http://localhost:11435  # bundled container, host-only port
+    echo -e "${YELLOW}Using the bundled Ollama container at ${OLLAMA_URL}${NC}"
+    ;;
+  http://host.docker.internal:*)
+    export OLLAMA_URL="http://localhost:${OLLAMA_URL#http://host.docker.internal:}"
+    ;;
+esac
+
 kill_services() {
   pkill -f "logai-api" 2>/dev/null || true
   pkill -f "logai-worker" 2>/dev/null || true
