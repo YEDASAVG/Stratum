@@ -1,0 +1,32 @@
+[package]
+name = "logai-store-lite"
+version = "0.2.0"
+edition = "2024"
+# rusqlite 0.44 declares rust-version 1.89.
+rust-version = "1.89"
+description = "Stratum Lite storage: logs (FTS5) and vectors (sqlite-vec) in one SQLite file"
+
+[dependencies]
+logai-core = { path = "../logai-core" }
+logai-store = { path = "../logai-store" }
+async-trait = "0.1"
+chrono = "0.4"
+# No default features: they only add a wasm build (sqlite-wasm-rs) we do not use.
+rusqlite = { version = "0.44", default-features = false, features = ["bundled", "cache"] }
+# Pinned: the vec0 on-disk format is part of the storage format (lite.md 12, risk 1).
+sqlite-vec = "=0.1.9"
+serde_json = "1"
+tokio = { version = "1", features = ["rt", "sync"] }
+tracing = "0.1"
+uuid = "1"
+zerocopy = "0.8"
+
+[dev-dependencies]
+logai-store = { path = "../logai-store", features = ["conformance"] }
+logai-embed = { path = "../logai-embed" }
+tempfile = "3"
+tokio = { version = "1", features = ["full"] }
+
+[[bench]]
+name = "lite"
+harness = false
