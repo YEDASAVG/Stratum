@@ -1,0 +1,34 @@
+# Changelog
+
+All notable changes to Stratum are listed here.
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
+
+## [0.1.0] - 2026-12-16
+
+First tagged release. It covers everything built since February 2026, plus a maintenance pass.
+
+### Security
+- Fixed SQL injection in `GET /api/anomalies` and `GET /api/logs/recent`. All ClickHouse queries that take user input now use bound parameters ([#8](https://github.com/YEDASAVG/Stratum/pull/8)).
+- Capped result limits on `/api/logs/recent` and `/api/search` at 500 ([#8](https://github.com/YEDASAVG/Stratum/pull/8)).
+- Added a security policy with private vulnerability reporting ([#11](https://github.com/YEDASAVG/Stratum/pull/11)).
+
+### Added
+- `anomaly-runner` service: anomaly detection now actually runs 24/7 in Docker Compose and sends Slack alerts when `SLACK_WEBHOOK_URL` is set ([#9](https://github.com/YEDASAVG/Stratum/pull/9)).
+- Query understanding with TypeSafe Jev, with a rules-based fallback when no key is set ([#4](https://github.com/YEDASAVG/Stratum/pull/4)).
+- Proxmox log parser, alongside Apache, Nginx and syslog.
+- Remote deployment support (`STRATUM_HOST`) and a verbose CLI mode.
+- Ollama support for fully local, offline use.
+- CI on every pull request: Rust fmt, clippy and tests, plus dashboard lint and build ([#5](https://github.com/YEDASAVG/Stratum/pull/5)).
+- Contributing guide, issue templates and a pull request checklist ([#11](https://github.com/YEDASAVG/Stratum/pull/11)).
+
+### Fixed
+- Anomaly detection compared 5-minute counts against 1-minute baselines, which fired on normal traffic ([#9](https://github.com/YEDASAVG/Stratum/pull/9)).
+- A failed Slack send no longer swallows the alert for the whole cooldown, and cleared alerts are resolved ([#9](https://github.com/YEDASAVG/Stratum/pull/9)).
+- The example "Service Down" rule ships disabled, so fresh installs are not flooded with alerts ([#9](https://github.com/YEDASAVG/Stratum/pull/9)).
+- `setup.sh` no longer demands a Groq key from Ollama users and never leaves a broken `.env` behind ([#10](https://github.com/YEDASAVG/Stratum/pull/10)).
+- `LLM_PROVIDER=Ollama` (any case) no longer falls back to Groq silently ([#10](https://github.com/YEDASAVG/Stratum/pull/10)).
+- Apache `notice` lines now get a log level, and `alert`/`emerg` map to fatal ([#5](https://github.com/YEDASAVG/Stratum/pull/5)).
+- The test suite passes on a fresh clone ([#5](https://github.com/YEDASAVG/Stratum/pull/5)).
+- The `logai` database is created on first run, and the default Groq model is no longer a retired one ([#3](https://github.com/YEDASAVG/Stratum/pull/3)).
+
+[0.1.0]: https://github.com/YEDASAVG/Stratum/releases/tag/v0.1.0

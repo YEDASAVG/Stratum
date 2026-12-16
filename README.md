@@ -12,6 +12,12 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/YEDASAVG/Stratum/actions/workflows/ci.yml"><img src="https://github.com/YEDASAVG/Stratum/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/YEDASAVG/Stratum/releases"><img src="https://img.shields.io/github/v/release/YEDASAVG/Stratum" alt="Release"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-blue" alt="License"></a>
+</p>
+
+<p align="center">
   <img src="https://img.shields.io/badge/Rust-000000?style=for-the-badge&logo=rust&logoColor=white" alt="Rust">
   <img src="https://img.shields.io/badge/Next.js-black?style=for-the-badge&logo=next.js&logoColor=white" alt="Next.js">
   <img src="https://img.shields.io/badge/Docker-2496ED?style=for-the-badge&logo=docker&logoColor=white" alt="Docker">
