@@ -20,8 +20,9 @@
  * - LOGAI_API_KEY            if set, sent to the API as the X-API-Key header.
  *                            It never reaches the browser.
  * - API_PROXY_TIMEOUT_MS     how long to wait for the full API answer.
- *                            Default 120000, maximum 300000 (the limit of
- *                            Node's built-in fetch).
+ *                            Default and maximum 300000 (the limit of
+ *                            Node's built-in fetch), because chat answers
+ *                            from a local model on CPU can be slow.
  * - DASHBOARD_ALLOWED_HOSTS  optional comma list of host names (with an
  *                            optional :port) the dashboard is opened by.
  *                            Other Host headers get 403. Unset allows all.
@@ -33,7 +34,7 @@ export const dynamic = "force-dynamic"
 export const runtime = "nodejs"
 
 const DEFAULT_API_INTERNAL_URL = "http://localhost:3000"
-const DEFAULT_TIMEOUT_MS = 120_000
+const DEFAULT_TIMEOUT_MS = 300_000
 // Node's built-in fetch gives up waiting for headers or body after 300s no
 // matter what we ask, so a longer setting could never work.
 const MAX_TIMEOUT_MS = 300_000

@@ -16,11 +16,12 @@ export $(grep -v '^#' .env | xargs)
 # addresses would not resolve. Point them at the host instead.
 case "${OLLAMA_URL:-}" in
   http://ollama:11434|http://ollama:11434/)
-    export OLLAMA_URL=http://localhost:11435  # bundled container, host-only port
+    # Bundled container, host-only port (STRATUM_OLLAMA_HOST_PORT in docker-compose.yml)
+    export OLLAMA_URL="http://localhost:${STRATUM_OLLAMA_HOST_PORT:-11435}"
     echo -e "${YELLOW}Using the bundled Ollama container at ${OLLAMA_URL}${NC}"
     ;;
-  http://host.docker.internal:*)
-    export OLLAMA_URL="http://localhost:${OLLAMA_URL#http://host.docker.internal:}"
+  http://host.docker.internal|http://host.docker.internal[:/]*)
+    export OLLAMA_URL="http://localhost${OLLAMA_URL#http://host.docker.internal}"
     ;;
 esac
 

@@ -116,7 +116,9 @@ check_prereqs() {
                     ollama_url_host=$(printf '%s' "${ollama_config_url%/}" | sed -E 's#^https?://##; s#^[^@/]*@##; s#[:/].*$##')
                     if [ "$ollama_url_host" = "ollama" ]; then
                         echo -e "${YELLOW}! Bundled Ollama container: OLLAMA_URL=${ollama_config_url} only works inside Docker.${NC}"
-                        echo -e "  ./dev.sh runs the API on this machine and switches to http://localhost:11435"
+                        local host_port
+                        host_port="${STRATUM_OLLAMA_HOST_PORT:-$(read_env_var "STRATUM_OLLAMA_HOST_PORT" .env)}"
+                        echo -e "  ./dev.sh runs the API on this machine and switches to http://localhost:${host_port:-11435}"
                         echo -e "  (the container's host-only port) for you. Use that URL for other runs outside Docker."
                     else
                         echo -e "${GREEN}✓${NC} Using the bundled Ollama container"

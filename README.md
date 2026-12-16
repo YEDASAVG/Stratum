@@ -451,7 +451,7 @@ No host setting is needed. Open `http://your-server:3001` from any machine and t
 - Set `DASHBOARD_ALLOWED_HOSTS` to the names you open the dashboard with (for example `DASHBOARD_ALLOWED_HOSTS=stratum.lan,192.168.1.100:3001`). Requests for any other host name get a 403, which blocks DNS rebinding attacks. An entry without a port matches any port. Leave it empty to allow all; the dashboard logs a warning if `LOGAI_API_KEY` is set and this list is empty.
   - IPv6 addresses must use brackets, for example `[::1]` or `[fd00::5]:3001`.
   - Behind a reverse proxy, the dashboard may see the proxy's internal host name instead of the public one. List whatever Host reaches the dashboard, or configure the proxy to pass the original Host header.
-- Chat waits up to 120 seconds for an answer. Raise `API_PROXY_TIMEOUT_MS` (in milliseconds, up to `300000`) if a slow local model needs longer, and keep `OLLAMA_TIMEOUT_SECS` at or below it (see [Slow answers](#slow-answers-on-cpu)).
+- Chat waits up to 5 minutes for an answer (`API_PROXY_TIMEOUT_MS`, default and maximum `300000` milliseconds), since a local model on CPU can be slow (see [Slow answers](#slow-answers-on-cpu)).
 - Advanced: to make the browser call a separate API directly, build the dashboard with `NEXT_PUBLIC_API_URL` set (for example `docker build --build-arg NEXT_PUBLIC_API_URL=https://api.example.com/api ./dashboard`). It is fixed at build time. This mode cannot work with `LOGAI_API_KEY` set, because the browser has no key.
 
 ### Option 1: Local AI with Ollama (Default - Runs Locally)
@@ -495,9 +495,10 @@ docker compose up -d
 docker compose exec ollama ollama pull llama3.2:3b
 ```
 
-The container also listens on `127.0.0.1:11435` (this machine only), for
-running the API outside Docker: `./dev.sh` switches `OLLAMA_URL` to
-`http://localhost:11435` for you; use that URL for other runs outside Docker.
+The container also listens on `127.0.0.1:11435` (this machine only; change it
+with `STRATUM_OLLAMA_HOST_PORT`), for running the API outside Docker:
+`./dev.sh` switches `OLLAMA_URL` to `http://localhost:11435` for you; use that
+URL for other runs outside Docker.
 `STRATUM_OLLAMA_IMAGE_TAG` picks the Ollama image version (default `0.40.22`).
 
 The container runs on CPU. To use an NVIDIA GPU, install the
@@ -534,13 +535,15 @@ at the wrong path.
 
 #### Slow answers on CPU
 
-- One answer may take up to `OLLAMA_TIMEOUT_SECS` (default 300 seconds). After
-  that chat answers with HTTP 503 and suggests a smaller model, a lower
-  `OLLAMA_NUM_CTX` or a GPU.
-- The dashboard stops waiting sooner, after `API_PROXY_TIMEOUT_MS` (default
-  120000, so 2 minutes). On a slow CPU set `API_PROXY_TIMEOUT_MS=300000` (the
-  useful maximum: Node stops waiting after 300 seconds anyway) and keep
-  `OLLAMA_TIMEOUT_SECS` at or below `API_PROXY_TIMEOUT_MS / 1000`.
+- Each model call may take up to `OLLAMA_TIMEOUT_SECS` (default 240 seconds).
+  After that chat answers with HTTP 503 and suggests a smaller model, a lower
+  `OLLAMA_NUM_CTX` or a GPU. Most chats make one call; a causal "why"
+  question can make a few.
+- The dashboard waits up to `API_PROXY_TIMEOUT_MS` for the whole chat
+  (default 300000, so 5 minutes, which is also the maximum: Node stops waiting
+  after 300 seconds anyway). If you lower it, keep `OLLAMA_TIMEOUT_SECS` below
+  `API_PROXY_TIMEOUT_MS / 1000` so the hint arrives before the dashboard gives
+  up. If "why" questions still time out, use a smaller model or a GPU.
 - Stratum asks Ollama to keep the model loaded for 30 minutes after each
   question (`OLLAMA_KEEP_ALIVE=30m`), so the next question does not wait for
   it to load again. Use `-1` to keep it loaded, `0` to free the memory at once.

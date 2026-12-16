@@ -66,9 +66,10 @@ services:
       - ollama
     # Host-only port for running the API outside Docker (./dev.sh), which
     # uses OLLAMA_URL=http://localhost:11435. 11435 avoids clashing with an
-    # Ollama installed on the host, which uses 11434.
+    # Ollama installed on the host, which uses 11434. Change it with
+    # STRATUM_OLLAMA_HOST_PORT.
     ports:
-      - "127.0.0.1:11435:11434"
+      - "127.0.0.1:${STRATUM_OLLAMA_HOST_PORT:-11435}:11434"
     volumes:
       - ollama_data:/root/.ollama  # Downloaded models survive restarts
     healthcheck:
@@ -109,8 +110,8 @@ services:
       - OLLAMA_URL=${OLLAMA_URL:-http://host.docker.internal:11434}
       - OLLAMA_MODEL=${OLLAMA_MODEL:-llama3.2:3b}
       - OLLAMA_NUM_CTX=${OLLAMA_NUM_CTX:-8192}
-      # Keep at or below API_PROXY_TIMEOUT_MS / 1000 (dashboard timeout).
-      - OLLAMA_TIMEOUT_SECS=${OLLAMA_TIMEOUT_SECS:-300}
+      # Per model call. Keep below API_PROXY_TIMEOUT_MS / 1000 (dashboard).
+      - OLLAMA_TIMEOUT_SECS=${OLLAMA_TIMEOUT_SECS:-240}
       - OLLAMA_KEEP_ALIVE=${OLLAMA_KEEP_ALIVE:-30m}
       - GROQ_API_KEY=${GROQ_API_KEY:-}
       - GROQ_MODEL=${GROQ_MODEL:-openai/gpt-oss-20b}
@@ -204,7 +205,8 @@ services:
       - API_INTERNAL_URL=http://api:3000
       # Sent to the API as X-API-Key when set. Stays on the server.
       - LOGAI_API_KEY=${LOGAI_API_KEY:-}
-      - API_PROXY_TIMEOUT_MS=${API_PROXY_TIMEOUT_MS:-120000}
+      # Default and maximum 300000 (5 minutes) for slow local models.
+      - API_PROXY_TIMEOUT_MS=${API_PROXY_TIMEOUT_MS:-300000}
       # Optional host names the dashboard answers to (blocks DNS rebinding).
       - DASHBOARD_ALLOWED_HOSTS=${DASHBOARD_ALLOWED_HOSTS:-}
     depends_on:

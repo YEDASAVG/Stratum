@@ -16,10 +16,11 @@ pub const DEFAULT_OLLAMA_MODEL: &str = "llama3.2:3b";
 /// a prompt that does not fit. 8192 tokens costs llama3.2:3b about 1 GB of
 /// extra RAM.
 pub const DEFAULT_OLLAMA_NUM_CTX: u32 = 8192;
-/// Longest one answer may take. Matches the most the dashboard proxy can
-/// wait (API_PROXY_TIMEOUT_MS up to 300000), so a stalled Ollama can never
-/// hang a chat request forever.
-pub const DEFAULT_OLLAMA_TIMEOUT_SECS: u64 = 300;
+/// Longest one model call may take. A chat usually makes one call (a causal
+/// "why" question can make a few). Kept below the dashboard proxy's 300
+/// second limit, so a single stalled call returns the 503 hint before the
+/// proxy gives up, and a stalled Ollama never hangs a request forever.
+pub const DEFAULT_OLLAMA_TIMEOUT_SECS: u64 = 240;
 /// How long Ollama keeps the model in memory after a request. Its own
 /// default is 5 minutes, which makes the first question after a short break
 /// wait for the model to load again.
@@ -334,7 +335,7 @@ impl OllamaClient {
     /// - OLLAMA_URL: Base URL (default: http://localhost:11434)
     /// - OLLAMA_MODEL: Model name (default: llama3.2:3b)
     /// - OLLAMA_NUM_CTX: Context window in tokens (default: 8192)
-    /// - OLLAMA_TIMEOUT_SECS: Longest one answer may take (default: 300)
+    /// - OLLAMA_TIMEOUT_SECS: Longest one model call may take (default: 240)
     /// - OLLAMA_KEEP_ALIVE: How long Ollama keeps the model loaded (default: 30m)
     pub fn from_env() -> Result<Self, LlmError> {
         Ok(Self::with_num_ctx(

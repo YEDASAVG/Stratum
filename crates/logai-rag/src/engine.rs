@@ -82,7 +82,7 @@ impl RagConfig {
     /// - OLLAMA_URL: Ollama base URL (default: "http://localhost:11434")
     /// - OLLAMA_MODEL: Ollama model name (default: "llama3.2:3b")
     /// - OLLAMA_NUM_CTX: Ollama context window in tokens (default: 8192)
-    /// - OLLAMA_TIMEOUT_SECS: Longest one Ollama answer may take (default: 300)
+    /// - OLLAMA_TIMEOUT_SECS: Longest one Ollama call may take (default: 240)
     /// - OLLAMA_KEEP_ALIVE: How long Ollama keeps the model loaded (default: "30m")
     /// - LOGAI_MAX_CONTEXT_LOGS: Max logs in context (default: 10)
     pub fn from_env() -> Self {
