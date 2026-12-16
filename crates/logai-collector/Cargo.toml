@@ -1,0 +1,27 @@
+[package]
+name = "logai-collector"
+version = "0.2.0"
+edition = "2024"
+description = "Docker log collector for Stratum: follows container logs over the Docker API (GET only) and hands them to a LogSink."
+
+[dependencies]
+logai-core = { path = "../logai-core" }
+async-trait = "0.1"
+# Default features only: unix socket and plain tcp:// endpoints, no TLS stack.
+bollard = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+futures-util = "0.3"
+reqwest = { version = "0.13.2", features = ["json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["rt", "macros", "sync", "time"] }
+tokio-util = "0.7"
+tracing = "0.1"
+uuid = { version = "1", features = ["v4", "serde"] }
+
+[dev-dependencies]
+axum = "0.8"
+futures-util = "0.3"
+tempfile = "3"
+tokio = { version = "1", features = ["full"] }

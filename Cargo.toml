@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/logai-core",
     "crates/logai-store",
+    "crates/logai-store-lite",
     "crates/logai-embed",
     "crates/logai-store-full",
     "crates/logai-api",
@@ -10,6 +11,7 @@ members = [
     "crates/logai-worker",
     "crates/logai-anomaly",
     "crates/logai-rag",
+    "crates/logai-collector",
 ]
 
 [workspace.dependencies]

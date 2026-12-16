@@ -680,14 +680,15 @@ pub struct MaintenancePolicy {
     pub delete_chunk: usize,         // default 10_000
 }
 #[derive(Debug, Default)]
-pub struct MaintenanceReport { pub logs_deleted: u64, pub vectors_deleted: u64, pub vectors_evicted: u64, pub pages_freed: u64 }
+pub struct MaintenanceReport { pub logs_deleted: u64, pub vectors_deleted: u64, pub vectors_evicted: u64, pub vectors_moved: u64, pub pages_freed: u64 }
 
 pub struct SqliteStore { /* writer handle, read pool */ }
 impl SqliteStore {
     /// Opens or creates the file, runs migrations, starts the writer thread.
     pub async fn open(cfg: SqliteConfig) -> StoreResult<Arc<Self>>;
     pub async fn maintenance(&self, policy: &MaintenancePolicy) -> StoreResult<MaintenanceReport>;
-    /// Finishes queued writes, wal_checkpoint(TRUNCATE), PRAGMA optimize. Later calls return Closed.
+    /// Finishes queued writes, wal_checkpoint(TRUNCATE), PRAGMA optimize. Later calls return Closed
+    /// (a second close is a no-op).
     pub async fn close(&self) -> StoreResult<()>;
     pub fn db_bytes(&self) -> u64;
 }
@@ -695,7 +696,7 @@ impl LogStore for SqliteStore { /* backend_name() = "sqlite" */ }
 impl VectorStore for SqliteStore { /* backend_name() = "sqlite-vec" */ }
 ```
 
-`Arc<SqliteStore>` coerces to both `Arc<dyn LogStore>` and `Arc<dyn VectorStore>`.
+`Arc<SqliteStore>` coerces to both `Arc<dyn LogStore>` and `Arc<dyn VectorStore>`. `SqliteConfig::new(path)` fills in the defaults; `MaintenancePolicy` implements `Default`. `open` refuses a file whose `user_version` is newer than the build knows (`Backend`).
 
 ### 4.3 Schema (migration 1, `PRAGMA user_version = 1`)
 
@@ -747,21 +748,23 @@ CREATE VIRTUAL TABLE vec_logs USING vec0(
 - `raw` is dropped by default because nothing reads it (no reader in the codebase) and it roughly doubles row size; `STRATUM_STORE_RAW=true` keeps it.
 - Service names go through the `services` table (cached in the writer), so indexes hold integers.
 - `services()` is `SELECT name FROM services s WHERE EXISTS (SELECT 1 FROM logs WHERE service_id = s.id) ORDER BY name`.
-- Keyword search: each word becomes a quoted FTS5 prefix term (`"word"*`, with `"` doubled), joined by spaces (implicit AND), then joined to `logs` by rowid for the other filters. User text is never spliced in unquoted.
-- Bundled SQLite has no `sqrt` (Appendix A.3). `bucket_stats` selects `avg(val)`, `avg(val*val)`, `count(*)` from a `GROUP BY ts / (bucket_secs*1000)` subquery and computes `sqrt(max(avg2 - avg^2, 0))` in Rust.
+- Keyword search: each whitespace word is split into its runs of letters and digits (as the `unicode61` tokenizer splits messages, and as `MemoryStore` matches); every run becomes a quoted FTS5 prefix term (`"run"*`), all joined with `AND`, and the rows are selected with `rowid IN (SELECT rowid FROM logs_fts WHERE logs_fts MATCH ?)` plus the other filters. A word with no letters or digits returns no rows without running SQL. User text is never spliced in unquoted. (Quoting a whole word such as `"foo-bar"*` would make it a phrase, which is narrower than the contract.)
+- Bundled SQLite has no `sqrt` (Appendix A.3). `bucket_stats` selects `count(*)` and the error count per bucket (`GROUP BY` floor of `ts / (bucket_secs*1000)`, also correct before 1970) and computes the metric, mean and population stddev in Rust in two passes. The one-pass `avg(val*val) - avg(val)^2` was dropped: with nearly equal buckets its rounding error, after `sqrt`, is close to the 1e-6 the conformance suite allows.
 - Score: `vec0` returns cosine distance; the store returns `1.0 - distance` as `score`.
-- Future migrations: numbered functions run inside a transaction, keyed on `user_version`. Changing the `sqlite-vec` version requires a migration test that opens a database written by the old version.
+- Future migrations: numbered functions run inside a transaction, keyed on `user_version`. Each runs under `BEGIN IMMEDIATE` and re-reads `user_version` after taking the write lock, so two processes opening a new file at once cannot both migrate. Changing the `sqlite-vec` version requires a migration test that opens a database written by the old version.
 
 ### 4.4 Pragmas and connections
 
-- Writer connection: `synchronous = NORMAL`, `temp_store = MEMORY`, `cache_size = -32000`, `busy_timeout = 5000`, `foreign_keys = OFF` (integrity is kept by the writer).
+- Writer connection: `synchronous = NORMAL`, `temp_store = MEMORY`, `cache_size = -32000`, `busy_timeout = 5000`, `foreign_keys = OFF` (integrity is kept by the writer), `journal_size_limit = 64 MB` (the WAL shrinks back after a burst).
+- Durability: with `synchronous = NORMAL` in WAL mode an application crash (panic, `kill -9`, OOM kill) loses nothing acknowledged; a power loss or kernel crash can lose the last few acknowledged batches, never corrupting the file or leaving a batch half stored.
+- Files: `stratum.db` is created with mode 0600 before SQLite opens it; SQLite gives `-wal` and `-shm` the same mode. A file the process cannot write (mode 0444, another owner after an image update) is refused at `open` with `Unavailable`, because SQLite would otherwise open it read-only and every write would fail. `SQLITE_READONLY`, `SQLITE_CANTOPEN`, `SQLITE_NOTADB` and `SQLITE_CORRUPT` (all extended codes) map to `Unavailable` too, so the pipeline never drops rows because of the file.
 - Readers: `read_connections` connections opened with `SQLITE_OPEN_READ_ONLY`, `busy_timeout = 5000`, held in a small hand-written pool (`Mutex<Vec<Connection>>` plus a `tokio::sync::Semaphore`). No `r2d2_sqlite`, so the rusqlite version is not tied to another crate.
 - All SQLite calls run in `spawn_blocking` (readers) or on the writer thread, never on async worker threads.
 
 ### 4.5 Concurrency model: one writer
 
-- One OS thread owns the writer connection. Async callers send commands over a `tokio::mpsc` channel (capacity 64) and wait on a `oneshot` reply: `InsertLogs`, `UpsertVectors`, `TouchVectors`, `DeleteLogsOlderThan`, `DeleteVectorsOlderThan`, `EnforceVectorCap`, `IncrementalVacuum`, `Checkpoint`, `Close`.
-- Each command is one transaction. Large deletes are split into chunks of `delete_chunk` rows, each its own transaction, so ingest is never blocked for long (measured: 10k-row chunks take about 200 ms).
+- One OS thread owns the writer connection. Async callers send commands over a `tokio::mpsc` channel (capacity 64) and wait on a `oneshot` reply: `InsertLogs`, `UpsertVectors`, `TouchVectors`, `DeleteLogs` (one chunk), `DeleteVectors` (one chunk), `EnforceVectorCap` (one chunk), `CompactVectors`, `IncrementalVacuum` (one step), `Checkpoint`, `Close`. A panic inside a command becomes a `Backend` error for that caller; the thread keeps running.
+- Each command is one transaction. Large deletes are split into chunks of `delete_chunk` rows, each its own transaction, so ingest is never blocked for long (measured: 10k-row chunks take about 200 ms). Vector chunks are capped at 2,000 rows: a vec0 delete rewrites parts of its chunk's blobs and costs about 50 to 125 us when deletes are spread over many chunks.
 - WAL lets readers run while the writer writes.
 
 ### 4.6 Retention and maintenance
@@ -770,9 +773,10 @@ CREATE VIRTUAL TABLE vec_logs USING vec0(
 
 1. Delete logs older than `retention` in chunks: select rowids, delete from `logs` and `logs_fts` by rowid.
 2. Delete vectors with `ts < cutoff`.
-3. If vectors exceed `vector_cap`, delete the oldest (`ORDER BY ts LIMIT n`).
-4. `PRAGMA incremental_vacuum` stepped until it returns no rows. The pragma frees pages one step at a time; running it through `execute_batch` frees one page only (Appendix A.3: 37,500 free pages stayed until the statement was stepped to the end, then the file went from 283 MB to 129 MB).
-5. `PRAGMA wal_checkpoint(TRUNCATE)`.
+3. If vectors exceed `vector_cap`, delete the oldest (`ORDER BY ts, id LIMIT n`).
+4. Compact vectors: sqlite-vec 0.1.9 appends new vectors to the newest 1,024-slot chunk (1.5 MB of floats) and frees a chunk only when it is completely empty. A vector that keeps being touched outlives its neighbours and would pin a mostly empty chunk. Vectors in chunks that are under a quarter full (not the newest) are re-inserted, so those chunks empty out and are freed. This and `count` read the `vec_logs_rowids` / `vec_logs_chunks` shadow tables of the pinned version (a test checks the assumptions); `count` is a b-tree count of `vec_logs_rowids` (1 ms instead of a 70 ms `vec0` scan at 200k).
+5. `PRAGMA incremental_vacuum(4096)` steps, each stepped until it returns no rows, until the free list is empty. The pragma frees pages one step at a time; running it through `execute_batch` frees one page only (Appendix A.3: 37,500 free pages stayed until the statement was stepped to the end, then the file went from 283 MB to 129 MB).
+6. `PRAGMA wal_checkpoint(PASSIVE)`: never waits for readers, so the single writer is not held up (TRUNCATE waited up to the 5 s busy timeout while readers were active, measured about 1.1 s per run). `close` still uses TRUNCATE.
 
 ### 4.7 Embedding dedup
 
@@ -790,6 +794,18 @@ Measured (Appendix A.3, messages of about 85 characters): 1M rows in 5.0 s on on
 | 100k logs/day, 150-char messages | about 0.23 GB | dedup: typically under 20k vectors, about 33 MB | about 0.3 GB |
 | 1M logs/day, 150-char messages (about 330 B/row) | about 2.3 GB | capped at 200k, at most 330 MB | about 2.6 GB |
 | 1M logs/day, no dedup possible (unique text everywhere) | about 2.3 GB | 200k cap reached in hours; oldest evicted | about 2.6 GB |
+
+The spike ran in `/tmp`, which is tmpfs on the measuring machine. P2 measured `SqliteStore` through `insert_batch` (batches of 1,000) with the same rows as the spike, back to back with the spike binary (`cargo bench -p logai-store-lite --bench lite`, `STRATUM_BENCH_DIR` picks the file system):
+
+| Measurement | tmpfs | btrfs (zstd) home disk |
+|---|---|---|
+| 1M rows insert | 5.4 s (spike binary the same hour: 5.6 to 5.9 s) | 8.8 s (spike binary: 9.9 s) |
+| File size after checkpoint | 258 MB (258 B/row) | 258 MB |
+| Delete older half (500k rows, 10k chunks) / vacuum | 11.6 s / 0.27 s, 131.7 MB left | 12.0 s / 1.05 s |
+| Queries at 1M | newest 100: 0.08 ms; service + level: 0.14 ms; stats: 15 ms; 5-min metric: 0.05 ms; 60-min buckets: 2.0 ms; 24 h buckets: 58 ms; FTS common words: 129 ms; FTS prefix + service: 16 ms; 5-min window: 0.09 ms | |
+| 200k vectors upsert (1,000 per call) | 4.8 s, 351 MB | 11.1 s |
+| KNN at 200k (k = 10, unfiltered / service + level + 12 h) | 115 ms / 75 ms | 106 ms / 69 ms |
+| Vector cap 200k to 100k (2,000 per transaction) | 12.5 s | 15.0 s |
 
 RAM target for `stratum serve`: under 512 MB RSS at 1M logs/day (model about 90 MB on disk, page cache 32 MB, queue at most 10,000 entries). P6 measures and records it.
 
@@ -1108,10 +1124,19 @@ impl Collector {
 pub enum CollectorState { Starting, Running, Unavailable, Stopped }
 pub struct CollectorStatus { pub state: CollectorState, pub containers: usize, pub lines_sent: u64, pub lines_dropped_rate_limit: u64, pub last_error: Option<String> }
 
-/// POSTs batches to {api_url}/api/logs/batch with X-API-Key. Retries 5xx and
-/// network errors with backoff (blocking the caller: backpressure); 4xx gives Rejected.
+/// POSTs batches to {api_url}/api/logs/batch with X-API-Key. Retries 5xx, 408, 429
+/// and network errors with backoff, honouring Retry-After up to the maximum backoff
+/// (blocking the caller: backpressure); after the last attempt (default 6, 500 ms
+/// doubling to 10 s) it returns Unavailable and the collector retries the same batch
+/// later. Only 400 and 422 (bad data) give Rejected. 401, 403, 404, 413, redirects
+/// and other answers give Unavailable at once with a hint (key, URL, size), so a
+/// rotated key never drops logs. Redirects are not followed (the key stays with
+/// api_url). Batches over 1000 entries or 1 MiB go out as several requests.
 pub struct HttpSink { /* reqwest client */ }
-impl HttpSink { pub fn new(api_url: &str, api_key: Option<String>) -> Self; }
+impl HttpSink {
+    pub fn new(api_url: &str, api_key: Option<String>) -> Self;
+    pub fn with_retry(self, max_attempts: u32, initial: Duration, max: Duration) -> Self;
+}
 impl LogSink for HttpSink {}
 
 pub fn detect_level(line: &str) -> Option<LogLevel>;
@@ -1120,20 +1145,20 @@ pub fn detect_level(line: &str) -> Option<LogLevel>;
 ### 8.2 Behaviour
 
 - **Read-only use.** The collector only calls GET endpoints: `/version`, `/containers/json`, `/containers/{id}/json`, `/containers/{id}/logs`, `/events`. A test fails if any other method is sent. Note: mounting the socket with `:ro` does not make the API read-only; real enforcement needs a socket proxy (section 10.3).
-- **Discovery.** Subscribe to `/events` (filters `type=container`, `event=start|die|destroy`) first, then list running containers, so no container starting in between is missed. One follower task per container id.
+- **Discovery.** Subscribe to `/events` (filters `type=container`, `event=start|die|destroy`) first, then list running containers, so no container starting in between is missed. bollard sends a stream request only when it is first polled, so the subscription also passes `since = now - 1 s`, which makes Docker replay anything that happened while the list was read; a container seen both ways is started once. One follower task per container id. After `die`, the follower gets up to 2 s to read the last lines (Docker ends the stream itself) before it is stopped.
 - **Following.** `logs(id, follow=true, stdout=true, stderr=true, timestamps=true, since=S)`. bollard yields `StdOut`/`StdErr` frames for normal containers and `Console` for TTY containers (`Config.Tty`, from inspect). Frames are not lines: a line can span frames and a frame can hold many lines (verified with a split line in the fake API). The follower buffers per stream until `\n`, cuts lines at `max_line_bytes` (flagging `truncated` in fields), and flushes a partial line when the stream ends.
 - **Timestamps.** Each line starts with Docker's RFC 3339 nanosecond timestamp (verified on the real daemon); it becomes `LogEntry.timestamp` and is stripped from the message.
-- **Checkpoints.** `since` is whole seconds (`bollard` `LogsOptions.since: i32`, Appendix A.6). State per container: `last_ts_ns` of the last line handed to the sink. On resume: `since = floor(last_ts_ns / 1e9)`, and lines with `ts_ns <= last_ts_ns` are dropped, so there are no duplicates and no gaps. A container without a checkpoint starts at `max(StartedAt, now - backfill)`. State is written atomically (temp file, fsync, rename) every 5 s when changed and on shutdown; entries for containers that no longer exist are removed at startup (list with `all=true`) and on `destroy`.
+- **Checkpoints.** `since` is whole seconds (`bollard` `LogsOptions.since: i32`, Appendix A.6). State per container: `last_ts_ns` of the last line handed to the sink. On resume: `since = floor(last_ts_ns / 1e9)`, and lines with `ts_ns <= last_ts_ns` are dropped until the first line after the checkpoint arrives, so there are no duplicates and no gaps. Known edge: two lines with the very same nanosecond timestamp, split by a stop, lose the second. Clock jumps: `since` is never later than now; a checkpoint ahead of the clock resumes from now without skipping (a few duplicates instead of losing lines); lines older than the checkpoint that come after a newer line are kept. A container without a checkpoint starts at `max(StartedAt, now - backfill)`. State is written atomically (temp file, fsync, rename, fsync of the folder) every 5 s when changed, whenever a follower stops, and on shutdown; entries for containers that no longer exist are removed at startup (list with `all=true`) and on `destroy` (recently destroyed ids are remembered, at most 1,024, to ignore late acks).
   File format: `{"version":1,"containers":{"<id>":{"last_ts_ns":1765879200123456789}}}`.
 - **Loss window.** In Lite the checkpoint means "queued", not "stored": a crash loses at most the queue content (10,000 lines). A clean shutdown loses nothing.
 - **Service name.** Label `stratum.service`, else `com.docker.compose.service`, else the container name without the leading `/`.
 - **Opt out / opt in.** `stratum.ignore=true` skips a container. In `labeled` mode only `stratum.collect=true` containers are read.
-- **Self-exclusion.** Own container id from `/proc/self/mountinfo` (the `/var/lib/docker/containers/<64 hex>/` path, which works on cgroup v1 and v2), else `HOSTNAME` as an id prefix, else `STRATUM_SELF_CONTAINER`. The Compose files also put `stratum.ignore=true` on Stratum's own services.
-- **Level.** `detect_level` in order: a JSON object with a `level`, `severity`, `lvl` or `log.level` string; logfmt `level=...`; a level word (the same words `LogLevel::from_str` accepts, `crates/logai-core/src/lib.rs:27-37`) as the first token, optionally in `[...]`; else `None`, stored as Info. stderr alone does not mean error.
-- **Message and fields.** The message is the full line (JSON lines are kept whole so error details stay searchable). Fields: `container` (name) and `stream` (`stdout`/`stderr`/`tty`).
-- **Rate limit.** Token bucket per container (`rate_per_sec`, `burst`). Dropped lines are counted, and once a minute per container one Warn entry is emitted: `stratum: dropped N lines from <service> (rate limit)`.
+- **Self-exclusion.** Own container id from `/proc/self/mountinfo`: the `containers/<64 hex>/` component of the mount whose mount point is `/etc/hostname`, `/etc/hosts` or `/etc/resolv.conf` (works on cgroup v1 and v2, with a moved Docker data-root, and for Podman's `overlay-containers/<id>/`). Only those three mount points count: a process on the host also sees `.../containers/<id>/mounts/shm` of other containers. Else `HOSTNAME` as an id prefix when it is 12 or more hex characters. `STRATUM_SELF_CONTAINER` (`CollectorConfig::self_container_id`) is excluded in addition to the detected id, not instead of it. The Compose files also put `stratum.ignore=true` on Stratum's own services.
+- **Level.** `detect_level` in order: a JSON object with a `level`, `severity`, `lvl` or `log.level` string (also nested `{"log":{"level":..}}`, and pino/bunyan numbers 10 to 60); logfmt `level=...`; a level word (the same words `LogLevel::from_str` accepts, `crates/logai-core/src/lib.rs:27-37`) as the first token, optionally in `[...]`; else `None`, stored as Info. stderr alone does not mean error.
+- **Message and fields.** The message is the full line (JSON lines are kept whole so error details stay searchable). Fields: `container` (name) and `stream` (`stdout`/`stderr`/`tty`). Blank lines are skipped.
+- **Rate limit.** Token bucket per container (`rate_per_sec`, `burst`; `rate_per_sec = 0` turns it off). Dropped lines are counted, and at most once a minute per container one Warn entry is emitted: `stratum: dropped N lines from <service> (rate limit)` (fields `stream = "stratum"`, `dropped_lines = N`); pending drops are also reported when the stream ends or the collector stops.
 - **Batching.** Up to `batch_max` entries or `batch_linger`, then `sink.send`.
-- **Errors.** Docker unreachable: state `Unavailable`, one warning, retry with backoff up to 60 s, recover when it comes back. A follower error restarts that follower from its checkpoint.
+- **Errors.** Docker unreachable: state `Unavailable`, one warning, retry with backoff up to 60 s, recover when it comes back. The backoff resets only after a session stayed up for 30 s, so a proxy that answers `/version` but blocks `/events` does not cause a reconnect every second. A follower error restarts that follower from its checkpoint (backoff 1 s doubling to 30 s). A container whose logging driver cannot be read through the API is skipped until it starts again. Sink `Full`/`Unavailable`: the same batch is retried (500 ms doubling to 30 s), the error shows in `last_error` until the sink works again, and checkpoints move only after the sink accepts it; during shutdown, once one batch is given up no later batch is sent, so no checkpoint passes undelivered lines; `Rejected` drops the batch with an error log; `Closed` stops the collector with `CollectorError::SinkClosed`.
 
 ### 8.3 Feeding Lite and Full
 
@@ -1456,11 +1481,12 @@ Acceptance:
 
 Creates: `crates/logai-store-lite/**` (including `tests/conformance.rs` and `benches/`). Edits: root `Cargo.toml` members.
 
-Dependencies: `rusqlite = { version = "0.44", features = ["bundled"] }`, `sqlite-vec = "=0.1.9"`, `zerocopy`, `tempfile` (dev).
+Dependencies: `rusqlite = { version = "0.44", default-features = false, features = ["bundled", "cache"] }` (the default features only add a wasm build, `sqlite-wasm-rs`, and would bump `thiserror` workspace-wide in `Cargo.lock`), `sqlite-vec = "=0.1.9"`, `zerocopy`, `serde_json`, `tracing`, `tempfile` (dev), `logai-embed` (dev, for the dedup flow test).
 
 Acceptance:
 - Both conformance suites pass in plain `cargo test` (temp directories, no services).
-- Crash safety: drop the store without `close()` in the middle of a stream of batches, reopen, `PRAGMA integrity_check` = ok, every batch fully present or absent.
+- Vectors that are NaN, infinite or of zero length (in f32, as sqlite-vec computes) are `InvalidInput`: they have no cosine distance and would break every later search reaching them.
+- Crash safety: drop the store without `close()` in the middle of a stream of batches, reopen, `PRAGMA integrity_check` = ok, every batch fully present or absent. This covers application crashes; on power loss `synchronous = NORMAL` may lose the last few acknowledged batches (section 4.4).
 - Concurrency: reads during sustained writes never return `SQLITE_BUSY`.
 - Maintenance: after deleting half of 200k rows, the file shrinks (vacuum stepped to the end); vector cap evicts the oldest.
 - Migration: opening an existing v1 file is a no-op; `user_version` checked.
