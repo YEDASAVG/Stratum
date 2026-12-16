@@ -1,0 +1,315 @@
+name: Release images
+
+# Builds and publishes the prebuilt Docker images to GHCR:
+#   ghcr.io/yedasavg/stratum            (API, worker, anomaly runner, CLI tools)
+#   ghcr.io/yedasavg/stratum-dashboard  (Next.js dashboard)
+#
+# A vX.Y.Z tag builds both images for linux/amd64 and linux/arm64 on native
+# runners, pushes each platform by digest, then joins them into one
+# multi-arch tag. Tags: X.Y.Z and X.Y, plus latest when this is the highest
+# final release. Pre-releases such as v0.2.0-rc.1 only get 0.2.0-rc.1.
+#
+# Before building, the check job makes sure the tag is a valid version and
+# that CI passed on the tagged commit. See RELEASING.md.
+#
+# Running it by hand (Actions > Release images > Run workflow) is a dry run:
+# it builds both images for both platforms and pushes nothing.
+
+on:
+  push:
+    # Only version tags. The check job below validates the exact format.
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+"
+      - "v[0-9]+.[0-9]+.[0-9]+-*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  REGISTRY: ghcr.io
+  # GHCR image names must be lowercase
+  IMAGE_PREFIX: ghcr.io/yedasavg
+
+jobs:
+  check:
+    name: Check tag and CI
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      latest: ${{ steps.version.outputs.latest }}
+    steps:
+      - uses: actions/checkout@v6
+        if: github.event_name == 'push'
+        with:
+          # All tags, to work out whether this release is the newest one
+          fetch-depth: 0
+
+      - name: Validate the tag and decide on latest
+        id: version
+        if: github.event_name == 'push'
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          semver='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$'
+          if [[ ! "$TAG" =~ $semver ]]; then
+            echo "::error::Tag '$TAG' is not a version like v1.2.3 or v1.2.3-rc.1. Nothing was published."
+            exit 1
+          fi
+          latest=false
+          if [[ "$TAG" != *-* ]]; then
+            # latest only moves forward: a patch for an older line keeps it
+            newest=$(git tag --list 'v*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1)
+            if [ "$newest" = "$TAG" ]; then
+              latest=true
+            fi
+          fi
+          echo "Tag $TAG is valid. Move latest: $latest"
+          echo "latest=$latest" >> "$GITHUB_OUTPUT"
+
+      - name: Check the tagged commit is on main
+        if: github.event_name == 'push'
+        env:
+          SHA: ${{ github.sha }}
+        run: |
+          git fetch --no-tags origin main
+          if ! git merge-base --is-ancestor "$SHA" origin/main; then
+            echo "::error::Tagged commit ${SHA} is not on main. Only tag commits that are already merged to main. Nothing was published."
+            exit 1
+          fi
+          echo "Tagged commit ${SHA} is on main."
+
+      - name: Wait for CI to pass on the tagged commit
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          # Only ci.yml runs from a push to main for this exact commit count.
+          # A green pull request run is not enough. Waits up to 30 minutes
+          # while a run is still going, and retries failed API calls within
+          # the same limit.
+          for attempt in $(seq 1 60); do
+            if ! runs=$(gh api "repos/${REPO}/actions/workflows/ci.yml/runs?head_sha=${SHA}&event=push&branch=main&per_page=100"               --jq '[.workflow_runs[] | select(.event == "push" and .head_branch == "main") | {status, conclusion}]'); then
+              echo "GitHub API call failed (check ${attempt}/60), retrying in 30s..."
+              sleep 30
+              continue
+            fi
+            if jq -e 'any(.[]; .conclusion == "success")' <<< "$runs" > /dev/null; then
+              echo "CI passed on ${SHA}."
+              exit 0
+            fi
+            if jq -e 'any(.[]; .status != "completed")' <<< "$runs" > /dev/null; then
+              echo "CI is still running on ${SHA} (check ${attempt}/60), waiting 30s..."
+              sleep 30
+              continue
+            fi
+            # A tag pushed right after main may arrive before CI has started
+            if [ "$(jq 'length' <<< "$runs")" -eq 0 ] && [ "$attempt" -le 4 ]; then
+              echo "No CI run for ${SHA} yet (check ${attempt}/60), waiting 30s..."
+              sleep 30
+              continue
+            fi
+            echo "::error::No successful CI run from a push to main for ${SHA}. Tag a commit on main after CI is green, or re-run CI and then this workflow."
+            exit 1
+          done
+          echo "::error::No CI result for ${SHA} within 30 minutes. Re-run this workflow once CI on main is green."
+          exit 1
+
+  build:
+    name: Build ${{ matrix.image }} (${{ matrix.platform }})
+    needs: check
+    runs-on: ${{ matrix.runner }}
+    # arm64 builds from scratch when main has no arm64 cache yet
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [stratum, stratum-dashboard]
+        platform: [linux/amd64, linux/arm64]
+        include:
+          - image: stratum
+            context: .
+            # max keeps the compiled Rust dependencies (builder stage)
+            cache_mode: max
+            description: "Stratum backend services and CLI tools"
+          - image: stratum-dashboard
+            context: ./dashboard
+            # min keeps only the final image layers. The dashboard builds in
+            # a minute or two, and this keeps the repo under its 10 GB cache
+            # limit next to the Rust caches.
+            cache_mode: min
+            description: "Stratum web dashboard"
+          - platform: linux/amd64
+            runner: ubuntu-latest
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - name: Prepare
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: echo "PLATFORM_PAIR=${PLATFORM//\//-}" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@v6
+
+      - name: Docker meta
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.IMAGE_PREFIX }}/${{ matrix.image }}
+          # Only used for the version label here. The merge job sets the tags.
+          tags: |
+            type=semver,pattern={{version}}
+            type=ref,event=branch
+          labels: |
+            org.opencontainers.image.title=${{ matrix.image }}
+            org.opencontainers.image.description=${{ matrix.description }}
+            org.opencontainers.image.licenses=Apache-2.0
+          annotations: |
+            org.opencontainers.image.description=${{ matrix.description }}
+            org.opencontainers.image.licenses=Apache-2.0
+
+      - name: Log in to GHCR
+        if: github.event_name == 'push'
+        uses: docker/login-action@v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: docker/setup-buildx-action@v4
+
+      - name: Build and push by digest
+        id: build
+        uses: docker/build-push-action@v7
+        with:
+          context: ${{ matrix.context }}
+          platforms: ${{ matrix.platform }}
+          labels: ${{ steps.meta.outputs.labels }}
+          annotations: ${{ steps.meta.outputs.annotations }}
+          tags: ${{ env.IMAGE_PREFIX }}/${{ matrix.image }}
+          # Tag pushes upload the image by digest. A manual run only builds.
+          outputs: ${{ github.event_name == 'push' && 'type=image,push-by-digest=true,name-canonical=true,push=true' || 'type=cacheonly' }}
+          # One cache per image and platform, saved by docker.yml on main
+          # (both platforms). Tag runs only read it: a cache saved under a tag
+          # cannot be read by any other ref and would push main's out. A
+          # manual run on a branch saves its cache like docker.yml does.
+          cache-from: type=gha,scope=${{ matrix.image }}-${{ env.PLATFORM_PAIR }}
+          cache-to: ${{ github.ref_type == 'branch' && format('type=gha,mode={0},scope={1}-{2}', matrix.cache_mode, matrix.image, env.PLATFORM_PAIR) || '' }}
+
+      - name: Export digest
+        if: github.event_name == 'push'
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          mkdir -p "${RUNNER_TEMP}/digests"
+          touch "${RUNNER_TEMP}/digests/${DIGEST#sha256:}"
+
+      - name: Upload digest
+        if: github.event_name == 'push'
+        uses: actions/upload-artifact@v7
+        with:
+          # The "-linux-" part keeps "stratum" from matching
+          # "stratum-dashboard" artifacts in the merge job's pattern.
+          name: digests-${{ matrix.image }}-${{ env.PLATFORM_PAIR }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          overwrite: true
+          # Long enough to re-run only the merge job after a failure
+          retention-days: 7
+
+  merge:
+    name: Publish ${{ matrix.image }}
+    if: github.event_name == 'push'
+    needs: [check, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: stratum
+            description: "Stratum backend services and CLI tools"
+          - image: stratum-dashboard
+            description: "Stratum web dashboard"
+    steps:
+      - name: Download digests
+        uses: actions/download-artifact@v8
+        with:
+          path: ${{ runner.temp }}/digests
+          # Platform pairs always start with "linux-", so "stratum" never
+          # picks up the "stratum-dashboard" digests.
+          pattern: digests-${{ matrix.image }}-linux-*
+          merge-multiple: true
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: docker/setup-buildx-action@v4
+
+      - name: Docker meta
+        id: meta
+        uses: docker/metadata-action@v6
+        env:
+          # GHCR shows the description and licence from the multi-arch index
+          DOCKER_METADATA_ANNOTATIONS_LEVELS: index
+        with:
+          images: ${{ env.IMAGE_PREFIX }}/${{ matrix.image }}
+          # latest is decided by the check job: final releases only, and only
+          # when this is the highest version tagged so far
+          flavor: |
+            latest=false
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest,enable=${{ needs.check.outputs.latest == 'true' }}
+          annotations: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.description=${{ matrix.description }}
+            org.opencontainers.image.licenses=Apache-2.0
+
+      - name: Create manifest list and push
+        working-directory: ${{ runner.temp }}/digests
+        env:
+          IMAGE: ${{ env.IMAGE_PREFIX }}/${{ matrix.image }}
+        run: |
+          args=()
+          while IFS= read -r tag; do
+            args+=(--tag "$tag")
+          done < <(jq -r '.tags[]' <<< "$DOCKER_METADATA_OUTPUT_JSON")
+          while IFS= read -r annotation; do
+            args+=(--annotation "$annotation")
+          done < <(jq -r '.annotations[]' <<< "$DOCKER_METADATA_OUTPUT_JSON")
+          sources=()
+          for digest in *; do
+            sources+=("${IMAGE}@sha256:${digest}")
+          done
+          if [ "${#sources[@]}" -ne 2 ]; then
+            echo "Expected 2 platform digests, found ${#sources[@]}" >&2
+            exit 1
+          fi
+          docker buildx imagetools create "${args[@]}" "${sources[@]}"
+
+      - name: Inspect image
+        env:
+          IMAGE: ${{ env.IMAGE_PREFIX }}/${{ matrix.image }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: docker buildx imagetools inspect "${IMAGE}:${VERSION}"

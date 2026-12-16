@@ -1,5 +1,10 @@
 # LogAI Full Stack Docker Compose
 # Run: docker compose up -d
+#
+# Stratum's own services use prebuilt images from GHCR (linux/amd64 and
+# linux/arm64). Set STRATUM_VERSION in .env to pin a release, e.g. 0.2.0.
+# To build the images from source instead:
+#   docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
 
 services:
   # ============================================
@@ -59,9 +64,7 @@ services:
 
   # API Server
   api:
-    build:
-      context: .
-      dockerfile: Dockerfile
+    image: ghcr.io/yedasavg/stratum:${STRATUM_VERSION:-latest}
     # Published for the CLI and for apps sending logs. The dashboard does not
     # need it: it reaches the API over the Compose network.
     ports:
@@ -101,9 +104,7 @@ services:
 
   # Background Worker
   worker:
-    build:
-      context: .
-      dockerfile: Dockerfile
+    image: ghcr.io/yedasavg/stratum:${STRATUM_VERSION:-latest}
     environment:
       - RUST_LOG=info
       - NATS_URL=nats:4222
@@ -117,9 +118,7 @@ services:
 
   # Anomaly Detection & Alerting Runner
   anomaly:
-    build:
-      context: .
-      dockerfile: Dockerfile
+    image: ghcr.io/yedasavg/stratum:${STRATUM_VERSION:-latest}
     environment:
       - RUST_LOG=info
       - CLICKHOUSE_URL=http://clickhouse:8123
@@ -137,9 +136,7 @@ services:
 
   # Log Simulator (generates sample logs)
   simulator:
-    build:
-      context: .
-      dockerfile: Dockerfile
+    image: ghcr.io/yedasavg/stratum:${STRATUM_VERSION:-latest}
     environment:
       - API_URL=http://api:3000
     command: ["./logai-simulate"]
@@ -152,9 +149,7 @@ services:
 
   # Dashboard (Next.js)
   dashboard:
-    build:
-      context: ./dashboard
-      dockerfile: Dockerfile
+    image: ghcr.io/yedasavg/stratum-dashboard:${STRATUM_VERSION:-latest}
     ports:
       - "3001:3001"
     environment:

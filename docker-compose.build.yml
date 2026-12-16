@@ -1,0 +1,42 @@
+# Build Stratum's images from source instead of pulling them from GHCR.
+# For contributors, or when the prebuilt images are not available.
+#
+#   docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
+#
+# Add `-f docker-compose.override.yml` at the end if you have one: Compose
+# only loads it on its own when no -f flag is given.
+#
+# The built images get the same names and tags as the published ones, so a
+# plain `docker compose up -d` afterwards keeps using your local build until
+# you run `docker compose pull`.
+
+services:
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    pull_policy: build
+
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    pull_policy: build
+
+  anomaly:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    pull_policy: build
+
+  simulator:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    pull_policy: build
+
+  dashboard:
+    build:
+      context: ./dashboard
+      dockerfile: Dockerfile
+    pull_policy: build

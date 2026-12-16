@@ -87,6 +87,32 @@ cd Stratum
 
 **That's it. You're done.** 🎉
 
+### Prebuilt images (no Rust build)
+
+`setup.sh` downloads ready-made images from GitHub Container Registry, so a fresh install starts in about a minute instead of compiling Rust for 5 to 10 minutes:
+
+- `ghcr.io/yedasavg/stratum` (API, worker, anomaly runner and CLI tools)
+- `ghcr.io/yedasavg/stratum-dashboard` (the dashboard)
+
+Both are published for **linux/amd64** and **linux/arm64** (Apple Silicon Macs, AWS Graviton and other 64-bit ARM machines). They run as a non-root user.
+
+**Pin a version (recommended).** By default Compose uses `latest`. To stay on one release, set it in `.env`:
+
+```bash
+STRATUM_VERSION=0.2.0
+```
+
+To upgrade later, change that line and run `docker compose pull && docker compose up -d`.
+
+**Build from source instead.** For contributors, or if the images cannot be downloaded:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
+# or: STRATUM_BUILD_FROM_SOURCE=1 ./setup.sh
+```
+
+If the Stratum images cannot be downloaded (no network access to ghcr.io, no images published for that version yet, or the images are not public yet), `setup.sh` says so and builds from source automatically.
+
 ---
 
 ## 🎯 What Can It Do?
@@ -183,6 +209,7 @@ Set `SLACK_WEBHOOK_URL` to receive alerts in Slack.
 log-intelligence/
 ├── 🚀 setup.sh              # One-command setup
 ├── 🐳 docker-compose.yml    # All services defined here
+├── 🐳 docker-compose.build.yml  # Build images from source instead of pulling
 ├── 📄 Dockerfile            # Rust backend container
 │
 ├── crates/                  # Rust code (the backend)
@@ -594,7 +621,8 @@ docker compose logs api
 
 # Common fixes:
 docker compose down
-docker compose up -d --build
+docker compose pull
+docker compose up -d
 ```
 
 ---
