@@ -39,7 +39,9 @@ permissions:
 
 concurrency:
   group: docker-${{ github.ref }}
-  cancel-in-progress: true
+  # Pull requests cancel older runs. Pushes to main queue instead, so a run
+  # that is saving the cache (arm64 takes longest) is never cut off.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   compose:
@@ -66,8 +68,14 @@ jobs:
         include:
           - image: stratum
             context: .
+            # max keeps the compiled Rust dependencies (builder stage)
+            cache_mode: max
           - image: stratum-dashboard
             context: ./dashboard
+            # min keeps only the final image layers. The dashboard builds in
+            # a minute or two, and this keeps the repo under its 10 GB cache
+            # limit next to the Rust caches.
+            cache_mode: min
     env:
       # Cache scope suffix, the same as release.yml uses
       PAIR: ${{ matrix.platform == 'linux/arm64' && 'linux-arm64' || 'linux-amd64' }}
@@ -85,4 +93,4 @@ jobs:
           outputs: type=cacheonly
           # Same scope names as release.yml, so tag builds reuse this cache
           cache-from: type=gha,scope=${{ matrix.image }}-${{ env.PAIR }}
-          cache-to: ${{ github.event_name == 'push' && format('type=gha,mode=max,scope={0}-{1}', matrix.image, env.PAIR) || '' }}
+          cache-to: ${{ github.event_name == 'push' && format('type=gha,mode={0},scope={1}-{2}', matrix.cache_mode, matrix.image, env.PAIR) || '' }}

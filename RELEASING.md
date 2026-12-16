@@ -18,9 +18,10 @@ linux/amd64 and linux/arm64.
    ```
 
 4. Watch the "Release images" run in the Actions tab. Its first job stops the
-   release if the tag is not a version (`vX.Y.Z` or `vX.Y.Z-rc.N`) or if CI
-   did not pass on the tagged commit. It waits up to 30 minutes for a CI run
-   that is still going.
+   release if the tag is not a version (`vX.Y.Z` or `vX.Y.Z-rc.N`), if the
+   tagged commit is not on `main`, or if CI did not pass for that commit on a
+   push to `main` (a green pull request run does not count). It waits up to
+   30 minutes for a CI run that is still going.
 5. Create the GitHub release from the tag, using the CHANGELOG section.
 
 ## First release only: make the packages public
@@ -55,6 +56,12 @@ Pushes to `main` that touch the images save a build cache for both platforms
 saved under a tag cannot be used by any other run. If `main` has no cache yet,
 the release compiles every Rust dependency from scratch; arm64 then takes the
 longest, and the job timeout (90 minutes) leaves room for that.
+
+The backend caches keep the compiled Rust dependencies (`mode=max`). The
+dashboard caches keep only the final image layers (`mode=min`), so all caches
+together stay under GitHub's 10 GB per repository. Runs on `main` queue
+instead of cancelling each other, so a cache that is being saved is not cut
+off.
 
 ## If something fails
 

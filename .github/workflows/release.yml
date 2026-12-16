@@ -74,6 +74,18 @@ jobs:
           echo "Tag $TAG is valid. Move latest: $latest"
           echo "latest=$latest" >> "$GITHUB_OUTPUT"
 
+      - name: Check the tagged commit is on main
+        if: github.event_name == 'push'
+        env:
+          SHA: ${{ github.sha }}
+        run: |
+          git fetch --no-tags origin main
+          if ! git merge-base --is-ancestor "$SHA" origin/main; then
+            echo "::error::Tagged commit ${SHA} is not on main. Only tag commits that are already merged to main. Nothing was published."
+            exit 1
+          fi
+          echo "Tagged commit ${SHA} is on main."
+
       - name: Wait for CI to pass on the tagged commit
         if: github.event_name == 'push'
         env:
@@ -81,11 +93,16 @@ jobs:
           REPO: ${{ github.repository }}
           SHA: ${{ github.sha }}
         run: |
-          # Checks ci.yml runs for this exact commit. Waits up to 30 minutes
-          # while a run is still going, then gives up.
+          # Only ci.yml runs from a push to main for this exact commit count.
+          # A green pull request run is not enough. Waits up to 30 minutes
+          # while a run is still going, and retries failed API calls within
+          # the same limit.
           for attempt in $(seq 1 60); do
-            runs=$(gh api "repos/${REPO}/actions/workflows/ci.yml/runs?head_sha=${SHA}&per_page=100" \
-              --jq '[.workflow_runs[] | {status, conclusion}]')
+            if ! runs=$(gh api "repos/${REPO}/actions/workflows/ci.yml/runs?head_sha=${SHA}&event=push&branch=main&per_page=100"               --jq '[.workflow_runs[] | select(.event == "push" and .head_branch == "main") | {status, conclusion}]'); then
+              echo "GitHub API call failed (check ${attempt}/60), retrying in 30s..."
+              sleep 30
+              continue
+            fi
             if jq -e 'any(.[]; .conclusion == "success")' <<< "$runs" > /dev/null; then
               echo "CI passed on ${SHA}."
               exit 0
@@ -101,10 +118,10 @@ jobs:
               sleep 30
               continue
             fi
-            echo "::error::No successful CI run for ${SHA}. Tag a commit on main after CI is green, or re-run CI and then this workflow."
+            echo "::error::No successful CI run from a push to main for ${SHA}. Tag a commit on main after CI is green, or re-run CI and then this workflow."
             exit 1
           done
-          echo "::error::CI did not finish on ${SHA} within 30 minutes. Re-run this workflow once it is green."
+          echo "::error::No CI result for ${SHA} within 30 minutes. Re-run this workflow once CI on main is green."
           exit 1
 
   build:
@@ -124,9 +141,15 @@ jobs:
         include:
           - image: stratum
             context: .
+            # max keeps the compiled Rust dependencies (builder stage)
+            cache_mode: max
             description: "Stratum backend services and CLI tools"
           - image: stratum-dashboard
             context: ./dashboard
+            # min keeps only the final image layers. The dashboard builds in
+            # a minute or two, and this keeps the repo under its 10 GB cache
+            # limit next to the Rust caches.
+            cache_mode: min
             description: "Stratum web dashboard"
           - platform: linux/amd64
             runner: ubuntu-latest
@@ -183,7 +206,7 @@ jobs:
           # cannot be read by any other ref and would push main's out. A
           # manual run on a branch saves its cache like docker.yml does.
           cache-from: type=gha,scope=${{ matrix.image }}-${{ env.PLATFORM_PAIR }}
-          cache-to: ${{ github.ref_type == 'branch' && format('type=gha,mode=max,scope={0}-{1}', matrix.image, env.PLATFORM_PAIR) || '' }}
+          cache-to: ${{ github.ref_type == 'branch' && format('type=gha,mode={0},scope={1}-{2}', matrix.cache_mode, matrix.image, env.PLATFORM_PAIR) || '' }}
 
       - name: Export digest
         if: github.event_name == 'push'
