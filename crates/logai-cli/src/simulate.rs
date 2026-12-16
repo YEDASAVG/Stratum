@@ -11,7 +11,17 @@ use std::collections::HashMap;
 use std::time::Duration;
 use uuid::Uuid;
 
-const API_URL: &str = "http://localhost:3000";
+// Default API address. The API_URL environment variable overrides it, which
+// Docker Compose uses to point the simulator at the api service.
+const DEFAULT_API_URL: &str = "http://localhost:3000";
+
+fn api_url() -> String {
+    std::env::var("API_URL")
+        .ok()
+        .map(|url| url.trim().trim_end_matches('/').to_string())
+        .filter(|url| !url.is_empty())
+        .unwrap_or_else(|| DEFAULT_API_URL.to_string())
+}
 
 // 5 Services
 #[allow(dead_code)]
@@ -755,7 +765,7 @@ async fn send_log(
     client: &reqwest::Client,
     log: &LogEntry,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let url = format!("{}/api/logs", API_URL);
+    let url = format!("{}/api/logs", api_url());
     client
         .post(&url)
         .json(log)

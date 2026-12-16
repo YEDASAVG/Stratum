@@ -1,13 +1,16 @@
 <h1 align="center">Stratum</h1>
 
 <p align="center">
-  <strong>🧠 Ask your logs questions. Get answers in plain English.</strong>
+  <strong>🧠 Ask your logs questions. Get answers in plain English.</strong><br>
+  Self-hosted, runs on your own hardware, with a local AI model by default.
 </p>
 
 <p align="center">
-  <a href="#-one-command-setup">Setup</a> •
+  <a href="#-quick-start">Quick start</a> •
+  <a href="#-send-your-first-logs">Send logs</a> •
+  <a href="#-hardware">Hardware</a> •
+  <a href="#-unraid-proxmox-and-other-hosts">Unraid and Proxmox</a> •
   <a href="#-what-can-it-do">Features</a> •
-  <a href="#-how-it-works">How It Works</a> •
   <a href="#-faq">FAQ</a>
 </p>
 
@@ -17,103 +20,131 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-blue" alt="License"></a>
 </p>
 
-<p align="center">
-  <img src="https://img.shields.io/badge/Rust-000000?style=for-the-badge&logo=rust&logoColor=white" alt="Rust">
-  <img src="https://img.shields.io/badge/Next.js-black?style=for-the-badge&logo=next.js&logoColor=white" alt="Next.js">
-  <img src="https://img.shields.io/badge/Docker-2496ED?style=for-the-badge&logo=docker&logoColor=white" alt="Docker">
-  <img src="https://img.shields.io/badge/ClickHouse-FFCC01?style=for-the-badge&logo=clickhouse&logoColor=black" alt="ClickHouse">
-</p>
-
 ---
 
 ## 🤔 What is this?
 
-You know how you have thousands of log files and when something breaks, you spend hours searching through them?
+Something broke, and the answer is buried in thousands of log lines. Instead of this:
 
-**Stratum fixes that.**
-
-Instead of this:
 ```bash
 grep -r "error" /var/log/ | grep "payment" | grep "timeout" | head -50
-# 😫 Still no idea what's wrong...
+# Still no idea what's wrong...
 ```
 
-You just ask:
-```
-"Why did payments fail last night?"
-```
+you ask Stratum: *"Why did payments fail last night?"*
 
-And get:
-```
-The payment failures occurred due to a database connection timeout.
-At 2:47 AM, the connection pool was exhausted because of a memory leak
-in the order-service. Here's the root cause chain:
+It finds the relevant lines by meaning, not just keywords, and an AI model explains what happened, shows the evidence and suggests a fix. Everything runs in Docker on your machine. With the default local model ([Ollama](https://ollama.com)), nothing leaves it.
 
-1. 02:30 - Memory usage exceeded 90%
-2. 02:45 - Connection pool warnings started
-3. 02:47 - First payment timeout
-4. 02:52 - Service restarted automatically
-
-Recommendation: Increase connection pool size and fix the memory leak
-in OrderProcessor.java line 234.
-```
+![Asking Stratum a question in the dashboard](docs/images/dashboard-chat.png)
 
 ---
 
-## 🚀 One-Command Setup
+## 🚀 Quick start
 
-### Prerequisites
-- [Docker](https://docs.docker.com/get-docker/) installed, with the Compose plugin (`docker compose`)
-- That's all. Stratum runs its AI model locally with [Ollama](https://ollama.com), with no API key. After the first download of the images and the model, it works offline. Use the Ollama you already have, or let setup run Ollama in a Docker container for you.
-- Optional: a free [Groq API key](https://console.groq.com) if you prefer a fast cloud model
-
-### Let's Go!
+**You need:** [Docker](https://docs.docker.com/get-docker/) with the Compose plugin (`docker compose version` works), and about 8 GB of RAM for the stack plus the default model ([details](#-hardware)).
 
 ```bash
-# 1. Clone the repo
-git clone https://github.com/YEDASAVG/Stratum.git
-cd Stratum
-
-# 2. Run setup. It asks where the AI model runs:
-#    1) Ollama on this machine  2) Ollama in Docker (bundled)  3) Groq cloud
+git clone https://github.com/YEDASAVG/Stratum.git && cd Stratum
 ./setup.sh
-
-# Or run non-interactively:
-# LLM_PROVIDER=ollama ./setup.sh                        # Ollama on this machine
-# LLM_PROVIDER=ollama OLLAMA_MODE=bundled ./setup.sh    # Ollama in Docker
-# GROQ_API_KEY=gsk_... ./setup.sh                       # Groq cloud
-
-# 3. Open your browser
-# Dashboard: http://localhost:3001
+# then open http://localhost:3001
 ```
 
-**That's it. You're done.** 🎉
+`./setup.sh` asks one question, where the AI model runs:
 
-### Prebuilt images (no Rust build)
+| Choice | Pick it when |
+|---|---|
+| **1) Ollama on this machine** | You already run Ollama. It is suggested when Ollama answers on port 11434. |
+| **2) Ollama in Docker** | You have no Ollama. Setup starts a bundled Ollama container and downloads `llama3.2:3b` (about 2 GB) once. |
+| **3) Groq cloud** | You want fast answers and accept that your question and matching log lines go to Groq. Needs a free API key. |
 
-`setup.sh` downloads ready-made images from GitHub Container Registry, so a fresh install starts in about a minute instead of compiling Rust for 5 to 10 minutes:
+Then it writes `.env`, downloads the prebuilt Stratum images from GitHub Container Registry, starts everything and waits for the API to be healthy.
 
-- `ghcr.io/yedasavg/stratum` (API, worker, anomaly runner and CLI tools)
-- `ghcr.io/yedasavg/stratum-dashboard` (the dashboard)
+> **Note:** until the first prebuilt images (v0.2.0) are published, the download fails and `setup.sh` builds the images from source instead. That works, it just takes 5 to 10 minutes the first time.
 
-Both are published for **linux/amd64** and **linux/arm64** (Apple Silicon Macs, AWS Graviton and other 64-bit ARM machines). They run as a non-root user.
+Running it on a server? Open `http://<server-ip>:3001` from any machine, no extra setting needed ([details](#remote-deployment-servervps)).
 
-**Pin a version (recommended).** By default Compose uses `latest`. To stay on one release, set it in `.env`:
+<details>
+<summary>Run setup without questions</summary>
 
 ```bash
-STRATUM_VERSION=0.2.0
+LLM_PROVIDER=ollama ./setup.sh                        # 1) Ollama on this machine
+LLM_PROVIDER=ollama OLLAMA_MODE=bundled ./setup.sh    # 2) Ollama in Docker
+GROQ_API_KEY=gsk_... ./setup.sh                       # 3) Groq cloud
+STRATUM_BUILD_FROM_SOURCE=1 ./setup.sh                # always build the images locally
 ```
 
-To upgrade later, change that line and run `docker compose pull && docker compose up -d`.
+`OLLAMA_MODEL=llama3.1:8b` picks another model. `setup.sh` only asks when there is no `.env` yet: delete `.env` to choose again.
+</details>
 
-**Build from source instead.** For contributors, or if the images cannot be downloaded:
+---
+
+## 📨 Send your first logs
+
+**1. Try the demo data.** A simulator sends realistic logs from five fake services, with payment failures, login attacks and a slow database mixed in:
 
 ```bash
-docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
-# or: STRATUM_BUILD_FROM_SOURCE=1 ./setup.sh
+docker compose --profile demo up -d
+# With the bundled Ollama container (choice 2), name both profiles,
+# because --profile replaces COMPOSE_PROFILES from .env:
+docker compose --profile ollama --profile demo up -d
 ```
 
-If the Stratum images cannot be downloaded (no network access to ghcr.io, no images published for that version yet, or the images are not public yet), `setup.sh` says so and builds from source automatically.
+Stop it again with `docker compose stop simulator`.
+
+**2. Send a log over HTTP** from a script or your app (port 3000 is the API):
+
+```bash
+curl -X POST http://localhost:3000/api/logs \
+  -H "Content-Type: application/json" \
+  -d '{"message": "Payment timeout after 30s", "level": "error", "service": "checkout"}'
+```
+
+**3. Import a log file with the `logai` CLI.** The CLI is already inside the Stratum image, so there is nothing to build. Run this from the Stratum folder and feed the file on standard input:
+
+```bash
+docker compose exec -T api ./logai ingest /dev/stdin --format nginx --service nginx < /var/log/nginx/access.log
+```
+
+`--format` is one of `json`, `nginx`, `apache`, `syslog` or `proxmox`. Files over about 2 MB need splitting first ([how](#large-files)).
+
+Now open http://localhost:3001 and ask something like *"What errors happened in the last hour?"*
+
+More ways in: [Connect your logs](#-connect-your-logs), [Docker container logs](docs/docker-logs.md), [Proxmox host logs](docs/proxmox.md#send-proxmox-logs).
+
+| Overview | Logs |
+|---|---|
+| ![Dashboard overview with log, service and error counts](docs/images/dashboard-overview.png) | ![Log explorer with level and service filters](docs/images/dashboard-logs.png) |
+
+---
+
+## 💻 Hardware
+
+Rough guidance, not hard limits. The stack has no memory limits set in Compose. With the demo data it used about 1 GB of RAM at idle (ClickHouse about 450 MB; Qdrant, the API and the worker about 130 to 170 MB each).
+
+| Stratum itself | Minimum | Comfortable |
+|---|---|---|
+| ClickHouse, Qdrant, NATS, API, worker, dashboard | 2 CPU cores, 2 GB RAM | 4 CPU cores, 4 GB RAM |
+| Disk | about 2.5 GB for the images, plus your logs | an SSD with room to grow |
+
+The AI model comes on top. These numbers match [Picking a model](#picking-a-model):
+
+| Model size | Example | Download | RAM on CPU | GPU instead | On CPU |
+|---|---|---|---|---|---|
+| 3B | `llama3.2:3b` (default) | ~2 GB | ~4 GB | 4 GB card | quick, even on CPU |
+| 7B / 8B | `qwen2.5:7b`, `llama3.1:8b` | ~5 GB | ~8 GB | 8 GB card | about 30 to 60 seconds per answer in our test (`qwen2.5-coder:7b`, 16-core laptop CPU) |
+| 14B | `qwen2.5:14b` | ~9 GB | ~16 GB | 12 GB card | slow, use a GPU |
+
+- With a GPU, the model sits in GPU memory instead of RAM. See [Using an NVIDIA GPU](#using-an-nvidia-gpu) for the bundled container.
+- The bundled Ollama image itself takes about 8.5 GB of disk. If you already run Ollama, choice 1 saves that.
+- Stratum also downloads a small embedding model (about 90 MB) on first start.
+
+---
+
+## 🏠 Unraid, Proxmox and other hosts
+
+- **[Unraid](docs/unraid.md):** run the stack from the command line, keep data in appdata, use your existing Ollama container, send container logs.
+- **[Proxmox](docs/proxmox.md):** run it in a VM or LXC, send the Proxmox journal and `pveproxy` logs.
+- **[Docker container logs](docs/docker-logs.md):** there is no built-in collector yet ([#6](https://github.com/YEDASAVG/Stratum/issues/6)). This page shows a workaround that works today.
 
 ---
 
@@ -151,7 +182,7 @@ The `anomaly` service watches ClickHouse logs on a schedule using rules in `conf
 - Error counts, error rates, or log volume spike above baseline (statistical rules)
 - Metrics cross a configured threshold, such as a service going quiet (volume drop)
 
-Set `SLACK_WEBHOOK_URL` to receive alerts in Slack.
+Set `SLACK_WEBHOOK_URL` to receive alerts in Slack. More alert channels are planned ([#7](https://github.com/YEDASAVG/Stratum/issues/7)).
 
 ### 📊 Beautiful Dashboard
 
@@ -172,7 +203,7 @@ Set `SLACK_WEBHOOK_URL` to receive alerts in Slack.
                                 │
                                 ▼
 ┌─────────────────────────────────────────────────────────────────────┐
-│                         LOG AI                                       │
+│                         STRATUM                                      │
 │  ┌─────────────┐  ┌─────────────┐  ┌─────────────┐                 │
 │  │   Parser    │  │  Embeddings │  │   Search    │                 │
 │  │ nginx,json  │  │   (AI)      │  │   (Qdrant)  │                 │
@@ -208,10 +239,11 @@ Set `SLACK_WEBHOOK_URL` to receive alerts in Slack.
 ## 📁 Project Structure
 
 ```
-log-intelligence/
+Stratum/
 ├── 🚀 setup.sh              # One-command setup
 ├── 🐳 docker-compose.yml    # All services defined here
 ├── 🐳 docker-compose.build.yml  # Build images from source instead of pulling
+├── 🐳 docker-compose.gpu.yml    # NVIDIA GPU for the bundled Ollama container
 ├── 📄 Dockerfile            # Rust backend container
 │
 ├── crates/                  # Rust code (the backend)
@@ -221,6 +253,9 @@ log-intelligence/
 │   ├── logai-worker/        # Background processor
 │   ├── logai-anomaly/       # Anomaly detection
 │   └── logai-cli/           # Terminal commands
+│
+├── config/                  # Anomaly rules (anomaly-rules.toml)
+├── docs/                    # Platform guides (Unraid, Proxmox, Docker logs)
 │
 └── dashboard/               # Next.js frontend
     ├── 🐳 Dockerfile
@@ -271,8 +306,17 @@ The dashboard forwards `/api` calls to the API at `http://localhost:3000` by def
 
 ### CLI Commands
 
+The `logai` CLI ships inside the Stratum image. From the Stratum folder:
+
 ```bash
-# Check if everything is running
+docker compose exec -T api ./logai stats
+```
+
+Or build it on your machine with `cargo build --release -p logai-cli` and use `./target/release/logai`. Both talk to the API at `http://localhost:3000` (change it with `--api-url`) and send `LOGAI_API_KEY` when it is set (or pass `--api-key`).
+
+```bash
+# Check that the API, Qdrant, ClickHouse and NATS answer
+# (only meaningful on the host: inside the container it only sees the API)
 logai status
 
 # Search logs
@@ -281,10 +325,10 @@ logai search "timeout error"
 # Ask AI a question  
 logai ask "What caused the crash at 3am?"
 
-# Interactive chat mode (keeps context)
+# Interactive chat mode (keeps context; with Docker use exec -it instead of -T)
 logai chat
 
-# Import your log files
+# Import your log files (with Docker: ingest /dev/stdin < file, see below)
 logai ingest /var/log/nginx/access.log --format nginx --service my-nginx
 
 # View recent logs
@@ -294,7 +338,7 @@ logai logs --limit 50
 logai stats
 ```
 
-> **Tip:** The CLI binary is at `./target/release/logai` after building
+`logai --help` and `logai <command> --help` list every option. Add `-v` before the command (`logai -v ingest ...`) to see how many lines parsed.
 
 ---
 
@@ -308,7 +352,9 @@ logai stats
 | **Syslog** | `Feb 10 14:00:00 server sshd[1234]: Failed password` |
 | **Proxmox** | `Feb 23 14:00:00 pve1 pveproxy[1234]: starting worker` |
 
-Don't see your format? The AI figures it out automatically for most logs!
+Lines that do not match the chosen format are still stored, as plain messages stamped with the import time, so search and chat still find them. For your own apps, JSON gives the best results (level, service, timestamp and extra fields). A new parser is a good first contribution: see [CONTRIBUTING.md](CONTRIBUTING.md#adding-a-log-format).
+
+Timestamps without a time zone (syslog, Proxmox, Apache, nginx error logs) are read as UTC. On a server that is not set to UTC they show up shifted by your offset.
 
 ---
 
@@ -368,86 +414,77 @@ curl -X POST http://localhost:3000/api/logs \
   }'
 ```
 
+**The fields:**
+
+| Field | Required | Notes |
+|---|---|---|
+| `message` | yes | The log text |
+| `level` | no | `trace`, `debug`, `info`, `warn`, `error` or `fatal`, lowercase. Anything else is refused with HTTP 422. Default `info` |
+| `service` | no | Default `unknown` |
+| `timestamp` | no | RFC 3339, for example `2026-12-16T10:00:00Z`. Default: the time it arrives |
+| `trace_id` | no | Groups lines from one request |
+| `fields` | no | Any JSON object with extra data |
+
+If `LOGAI_API_KEY` is set, add `-H "X-API-Key: your-key"` to every request.
+
 ### Option 2: From Existing Log Files
 
-Already have log files? Import them with the CLI:
+Already have log files? Import them with the CLI. With Docker, run it inside the API container and pass the file on standard input (run these from the Stratum folder):
 
 ```bash
 # Nginx access logs
-logai ingest /var/log/nginx/access.log --format nginx --service nginx
+docker compose exec -T api ./logai ingest /dev/stdin --format nginx --service nginx < /var/log/nginx/access.log
 
-# Apache logs  
-logai ingest /var/log/apache2/error.log --format apache --service apache
+# Apache logs
+docker compose exec -T api ./logai ingest /dev/stdin --format apache --service apache < /var/log/apache2/error.log
 
 # Syslog
-logai ingest /var/log/syslog --format syslog --service linux
+docker compose exec -T api ./logai ingest /dev/stdin --format syslog --service linux < /var/log/syslog
 
-# Proxmox VE logs
-logai ingest /var/log/pveproxy/access.log --format proxmox --service proxmox
+# Proxmox VE journal, read over SSH (more options in docs/proxmox.md)
+ssh root@pve1 'TZ=UTC journalctl -q --no-pager -o short --since "1 hour ago"' \
+  | docker compose exec -T api ./logai ingest /dev/stdin --format proxmox --service pve1
 
-# JSON logs (common with Docker)
-logai ingest /var/log/myapp/app.log --format json --service my-app
+# JSON lines, one object per line with at least "message" (add "service" to each line)
+docker compose exec -T api ./logai ingest /dev/stdin --format json < /var/log/myapp/app.log
 ```
 
-> **Note:** The CLI binary is called `logai`. After building, find it at `./target/release/logai`
+With a CLI you built yourself, pass the path instead: `logai ingest /var/log/syslog --format syslog --service linux`.
+
+#### Large files
+
+For every format except JSON, the CLI sends the whole file in one request, and the API refuses requests over 2 MB (`413 Payload Too Large`). Split bigger files into chunks of 5,000 lines first:
+
+```bash
+split -l 5000 /var/log/syslog /tmp/stratum-chunk-
+for f in /tmp/stratum-chunk-*; do
+  docker compose exec -T api ./logai ingest /dev/stdin --format syslog --service linux < "$f"
+done
+rm /tmp/stratum-chunk-*
+```
+
+Each line is embedded by the worker before it shows up, so a big import takes a few minutes to appear in full.
 
 ### Option 3: From Docker Containers
 
-**Using Docker logging driver:**
-```yaml
-# docker-compose.yml for YOUR app
-services:
-  my-app:
-    image: your-app:latest
-    logging:
-      driver: "fluentd"
-      options:
-        fluentd-address: "localhost:24224"
-        tag: "my-app"
+There is no built-in Docker log collector yet ([#6](https://github.com/YEDASAVG/Stratum/issues/6)). Until then, `docker logs` plus `jq` works well:
+
+```bash
+# Follow one container and send each new line as it appears
+docker logs -f -t --since 1s my-container 2>&1 \
+  | jq -R -c --unbuffered --arg svc my-container \
+      'capture("^(?<ts>\\S+) (?<msg>.*)$") | select(.msg != "") | {timestamp: .ts, message: .msg, service: $svc}' \
+  | while IFS= read -r line; do
+      curl -s -o /dev/null -X POST http://localhost:3000/api/logs \
+        -H "Content-Type: application/json" --data-binary "$line"
+    done
 ```
 
-**Or just pipe Docker logs:**
-```bash
-# One-liner to send all container logs
-docker logs -f my-container 2>&1 | while read line; do
-  curl -s -X POST http://localhost:3000/api/logs \
-    -H "Content-Type: application/json" \
-    -d "{\"message\": \"$line\", \"service\": \"my-container\"}"
-done
-```
+[docs/docker-logs.md](docs/docker-logs.md) has a one-off import, log levels, running it in the background and an API key version.
 
 ### Option 4: Using Log Forwarders
 
-**Fluent Bit** (lightweight, recommended)
-```ini
-# fluent-bit.conf
-[OUTPUT]
-    Name        http
-    Match       *
-    Host        localhost
-    Port        3000
-    URI         /api/logs
-    Format      json
-```
-
-**Vector** (by Datadog)
-```toml
-# vector.toml
-[sinks.stratum]
-type = "http"
-inputs = ["your_source"]
-uri = "http://localhost:3000/api/logs"
-encoding.codec = "json"
-```
-
-**Filebeat**
-```yaml
-# filebeat.yml
-output.http:
-  hosts: ["http://localhost:3000/api/logs"]
-  codec.json:
-    pretty: false
-```
+Not supported out of the box yet. The API takes **one JSON object per request** on `POST /api/logs` (with at least a `message` field), or `{"format", "service", "lines": [...]}` on `POST /api/logs/raw`. Fluent Bit, Vector and similar tools send batches as JSON arrays or with other field names by default, so their plain HTTP outputs do not fit without extra transforms. Built-in collection is tracked in [#6](https://github.com/YEDASAVG/Stratum/issues/6).
 
 ### Option 5: Try Demo Mode
 
@@ -458,7 +495,7 @@ Want to see it in action first? Start with simulated logs:
 docker compose --profile demo up -d
 ```
 
-This runs a simulator that generates logs from 5 fake services including payment failures, auth attacks, and database slowdowns - so you can test the AI without connecting your real apps.
+This runs a simulator that generates logs from 5 fake services including payment failures, auth attacks, and database slowdowns, so you can test the AI without connecting your real apps. With the bundled Ollama container, use `docker compose --profile ollama --profile demo up -d`. Stop the simulator with `docker compose stop simulator`.
 
 ---
 
@@ -502,6 +539,8 @@ ollama serve
 
 > **Note:** Use `host.docker.internal` when running in Docker. Use `localhost` only for local development outside Docker. On Linux, Ollama listens on `127.0.0.1` by default, so start it listening on `0.0.0.0` (`OLLAMA_HOST=0.0.0.0 ollama serve`, or set `OLLAMA_HOST=0.0.0.0` in its systemd service) for Docker containers to reach it. `./setup.sh` warns you when it sees Ollama listening on `127.0.0.1` only.
 
+**Ollama on another machine, or in its own container** (common on Unraid and Proxmox): point `OLLAMA_URL` at it, for example `OLLAMA_URL=http://192.168.1.50:11434`, and pull the model there.
+
 **B. Bundled Ollama container (nothing to install)**
 
 `./setup.sh` option 2 does all of this for you, including the model download.
@@ -528,7 +567,9 @@ with `STRATUM_OLLAMA_HOST_PORT`), for running the API outside Docker:
 URL for other runs outside Docker.
 `STRATUM_OLLAMA_IMAGE_TAG` picks the Ollama image version (default `0.40.22`).
 
-The container runs on CPU. To use an NVIDIA GPU, install the
+#### Using an NVIDIA GPU
+
+The bundled container runs on CPU. To use an NVIDIA GPU, install the
 [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html)
 and add the GPU override:
 
@@ -539,7 +580,7 @@ docker compose -f docker-compose.yml -f docker-compose.gpu.yml --profile ollama 
 # COMPOSE_FILE=docker-compose.yml:docker-compose.gpu.yml
 ```
 
-**Picking a model**
+#### Picking a model
 
 | Model | Download | RAM needed (roughly) | Notes |
 |---|---|---|---|
@@ -652,6 +693,32 @@ give me the gist of last night           Search / -         Summary / -
 Note row one: the regex matches the substring `api` inside `payments-api`
 and filters to a service that does not exist, which returns nothing.
 
+### Images and versions
+
+`setup.sh` and `docker compose up` run prebuilt images from GitHub Container Registry, so nothing is compiled on your machine:
+
+- `ghcr.io/yedasavg/stratum` (API, worker, anomaly runner and CLI tools)
+- `ghcr.io/yedasavg/stratum-dashboard` (the dashboard)
+
+Both are published for **linux/amd64** and **linux/arm64** (Apple Silicon Macs, AWS Graviton and other 64-bit ARM machines). They run as a non-root user.
+
+**Pin a version (recommended).** By default Compose uses `latest`. To stay on one release, set it in `.env`:
+
+```bash
+STRATUM_VERSION=0.2.0
+```
+
+To upgrade later, change that line and run `docker compose pull && docker compose up -d`.
+
+**Build from source instead.** For contributors, or if the images cannot be downloaded:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
+# or: STRATUM_BUILD_FROM_SOURCE=1 ./setup.sh
+```
+
+If the Stratum images cannot be downloaded (no network access to ghcr.io, no images published for that version yet, or the images are not public yet), `setup.sh` says so and builds from source automatically.
+
 ### Optional Settings
 
 ```bash
@@ -689,7 +756,8 @@ RUST_LOG=info cargo run -p logai-anomaly --bin anomaly-runner
 
 ### "How many logs can it handle?"
 
-- **Ingestion**: 50,000+ logs/second
+- **Ingestion**: the API accepts 50,000+ logs/second ([stress test](#-running-benchmarks))
+- **Processing**: the worker then embeds every log for search, which is the slow step. On a 16-core laptop CPU it stored about 150 logs/second, so a big import takes a while to appear in full
 - **Storage**: Millions of logs (ClickHouse is crazy efficient)
 - **Search**: <100ms response time
 
@@ -757,8 +825,10 @@ cargo run --release --bin logai-stress -- --rate 10000 --total 100000
 1. Fork the repo
 2. Create a branch (`git checkout -b feature/awesome`)
 3. Make your changes
-4. Run tests (`cargo test`)
+4. Run the checks from [CONTRIBUTING.md](CONTRIBUTING.md) (fmt, clippy, tests)
 5. Push and create a PR
+
+[CONTRIBUTING.md](CONTRIBUTING.md) covers running your changes in Docker and adding a log format.
 
 ---
 

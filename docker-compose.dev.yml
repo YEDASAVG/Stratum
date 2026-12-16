@@ -1,4 +1,4 @@
-# LogAI Development Docker Compose
+# Stratum development infrastructure (Docker Compose)
 # Only runs infrastructure services - use for local development
 # Usage: docker compose -f docker-compose.dev.yml up -d
 

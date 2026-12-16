@@ -1,4 +1,4 @@
-# LogAI Full Stack Docker Compose
+# Stratum full stack (Docker Compose)
 # Run: docker compose up -d
 #
 # Stratum's own services use prebuilt images from GHCR (linux/amd64 and
