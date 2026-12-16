@@ -49,8 +49,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         e
     })?;
 
-    let slack_from_env = config.apply_env_overrides();
-    if slack_from_env {
+    let from_env = config.apply_env_overrides().map_err(|e| {
+        error!(error = %e, "Invalid notifier environment variables");
+        e
+    })?;
+    if from_env.slack {
         info!("Slack notifications ENABLED (via SLACK_WEBHOOK_URL environment variable)");
     } else if config.slack.enabled {
         if config.slack.webhook_url.trim().is_empty() {
@@ -60,11 +63,43 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         } else {
             info!("Slack notifications ENABLED (via config file)");
         }
-    } else {
+    }
+    for (set, kind, variable) in [
+        (from_env.ntfy, "ntfy", "STRATUM_NTFY_URL"),
+        (from_env.discord, "discord", "STRATUM_DISCORD_WEBHOOK_URL"),
+        (from_env.gotify, "gotify", "STRATUM_GOTIFY_URL"),
+        (from_env.webhook, "webhook", "STRATUM_WEBHOOK_URL"),
+    ] {
+        if set {
+            info!(
+                notifier_kind = kind,
+                variable,
+                "Notifier configured from environment (replaces config entries of this type)"
+            );
+        }
+    }
+
+    // Validate every notifier now so a bad entry stops startup instead of
+    // being skipped at run time. Logs name notifiers by kind and name only.
+    let notifiers = logai_anomaly::notify::try_build_notifiers(&config).map_err(|e| {
+        error!(error = %e, "Invalid notifier configuration");
+        e
+    })?;
+    if notifiers.is_empty() {
         info!(
-            "Slack notifications DISABLED (set SLACK_WEBHOOK_URL or enable [slack] in config to send alerts to Slack)"
+            "No notifiers configured; alerts are only logged (add [[notifiers]] to the config or set SLACK_WEBHOOK_URL, STRATUM_NTFY_URL, STRATUM_DISCORD_WEBHOOK_URL, STRATUM_GOTIFY_URL + STRATUM_GOTIFY_TOKEN or STRATUM_WEBHOOK_URL)"
         );
     }
+    for notifier in &notifiers {
+        info!(
+            notifier_kind = notifier.kind(),
+            notifier_name = notifier.name(),
+            min_severity = notifier.min_severity().as_str(),
+            notify_resolved = notifier.notify_resolved(),
+            "Notifier enabled"
+        );
+    }
+    drop(notifiers);
 
     let safe_clickhouse_url = redact_url_userinfo(&clickhouse_url);
     info!(

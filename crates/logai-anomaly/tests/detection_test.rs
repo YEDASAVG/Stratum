@@ -111,6 +111,8 @@ async fn test_slack_client() {
         state: logai_anomaly::alerting::AlertState::Firing,
         severity: Severity::Critical,
         message: "Error count spike: 50 errors in 5 minutes".to_string(),
+        current_value: 50.0,
+        expected_value: 5.0,
         firing_at: Utc::now(),
         last_notified_at: Utc::now(),
         acknowledged_at: None,

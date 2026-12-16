@@ -1158,6 +1158,9 @@ pub enum NotifyError {
     /// Non-2xx answer; body cut to 200 characters.
     #[error("{kind} answered HTTP {status}: {body}")]
     Status { kind: &'static str, status: u16, body: String },
+    /// The channel cannot send at all (legacy `[slack]` enabled with an empty URL).
+    #[error("{kind} is not configured: {reason}")]
+    NotConfigured { kind: &'static str, reason: &'static str },
 }
 
 #[async_trait]
@@ -1169,21 +1172,22 @@ pub trait Notifier: Send + Sync {
     async fn send(&self, alert: &AlertMessage) -> Result<(), NotifyError>;
 }
 
-pub fn build_notifiers(config: &AnomalyConfig) -> Vec<Arc<dyn Notifier>>;
+pub fn build_notifiers(config: &AnomalyConfig) -> Vec<Arc<dyn Notifier>>;   // skips invalid entries (logged)
+pub fn try_build_notifiers(config: &AnomalyConfig) -> Result<Vec<Arc<dyn Notifier>>, ConfigError>; // startup check
 ```
 
 `Severity` gains `PartialOrd, Ord` with `Info < Warning < Critical` (`crates/logai-anomaly/src/config.rs:165-171`). `ActiveAlert` gains `current_value` and `expected_value` so the webhook can send them.
 
 ### 9.2 Implementations
 
-One shared `reqwest::Client`: 10 s total, 5 s connect (today's Slack values, `crates/logai-anomaly/src/slack.rs:9-10`). Every error goes through `without_url()`.
+One shared `reqwest::Client`: 10 s total, 5 s connect (today's Slack values, `crates/logai-anomaly/src/slack.rs:9-10`), redirects not followed (a 3xx answer is an error, so `X-Gotify-Key` and custom headers never reach another host). Every error goes through `without_url()`; at most 4 KB of an error body is read. Sends for all alerts of one rule tick run concurrently, at most 8 at a time.
 
 | Kind | Request |
 |---|---|
-| ntfy | `POST {url}` JSON `{"topic","title","message","priority","tags"}` (JSON publishing avoids non-ASCII header problems). Priority: Critical 5, Warning 4, Info 3. `Authorization: Bearer {token}` if set. Title: `[Stratum] {severity}: {rule} on {service}`. |
-| Discord | `POST {webhook_url}` JSON `{"username":"Stratum","embeds":[{"title","description","color","fields":[service,severity],"timestamp","footer":{"text":"Stratum Anomaly Detection"}}]}`; title cut to 256, description to 4096 characters. |
+| ntfy | `POST {url}` JSON `{"topic","title","message","priority","tags"}` (JSON publishing avoids non-ASCII header problems). Priority: Critical 5, Warning 4, Info 3. `Authorization: Bearer {token}` if set. Title: `[Stratum] {severity}: {rule} on {service}`. A `url` with a path is read as a topic URL (`https://ntfy.sh/my-topic`): its last segment is the topic when `topic` is empty or equal; anything else (including ntfy under a sub-path) is a config error. |
+| Discord | `POST {webhook_url}` JSON `{"username":"Stratum","embeds":[{"title","description","color","fields":[service,severity],"timestamp","footer":{"text":"Stratum Anomaly Detection"}}]}`; title cut to 256, description to 4096 characters. `"allowed_mentions":{"parse":[]}`, and every `@` in text gets a zero-width space after it so log content cannot ping anyone. |
 | Gotify | `POST {url}/message` with header `X-Gotify-Key: {token}` (not `?token=`, so it never appears in a URL), JSON `{"title","message","priority"}`; Critical 8, Warning 5, Info 2. |
-| Webhook | `POST {url}` with optional extra headers, JSON below. |
+| Webhook | `POST {url}` with optional extra headers (a configured `Content-Type` replaces the JSON one; the same header twice is a config error), JSON below. |
 | Slack | Today's message format (`crates/logai-anomaly/src/slack.rs:100-132`) behind the trait. |
 
 Webhook body, version 1:
@@ -1239,6 +1243,8 @@ Environment overrides, for setups that do not edit files. A non-empty variable r
 | `STRATUM_GOTIFY_URL` + `STRATUM_GOTIFY_TOKEN` | Gotify (both required; one alone is a startup error). |
 | `STRATUM_WEBHOOK_URL` (+ `STRATUM_WEBHOOK_AUTH_HEADER`) | Webhook; the second sets the `Authorization` header value. |
 
+`AnomalyConfig::apply_env_overrides()` returns `Result<EnvOverrides, ConfigError>` (it returned `bool` in v0.2.0); the binary then calls `try_build_notifiers` so a bad entry stops startup. `SLACK_WEBHOOK_URL` also removes `[[notifiers]]` entries of type `slack`, so exactly one Slack channel remains. Legacy `[slack]` enabled with an empty URL stays a startup warning, as in v0.2.0. Notifier entries reject unknown fields; unnamed entries are named after their type (`ntfy`, `ntfy-2`, ...).
+
 ### 9.4 Secret redaction
 
 - Custom `Debug` on every config struct, as `SlackConfig` does today (`crates/logai-anomaly/src/config.rs:33-45`): URLs show scheme and host only; tokens, ntfy topics (a topic is a read secret on public ntfy) and header values show `<redacted>`.
@@ -1249,8 +1255,10 @@ Environment overrides, for setups that do not edit files. A non-empty variable r
 
 - Final signatures: `AnomalyRunner::with_parts(config: AnomalyConfig, detector: AnomalyDetector, notifiers: Vec<Arc<dyn Notifier>>) -> Self` (P4) and `AnomalyRunner::from_config(config: AnomalyConfig, store: Arc<dyn LogStore>) -> Self`, which calls `with_parts(config, AnomalyDetector::new(store), build_notifiers(&config))` (P1 changes only this function's first lines and the test constructor calls).
 - Delivery: an alert that passes dedup and cooldown is sent to every notifier whose `min_severity` it meets. If all fail: not marked notified, everything retried next tick (today's behaviour, `crates/logai-anomaly/src/runner.rs:139-171`). If some succeed: marked notified (cooldown starts) and only the failed notifiers are retried each tick until they succeed or the alert resolves.
-- Resolved alerts go to notifiers with `notify_resolved = true`.
-- No notifiers configured: log-only path unchanged (`crates/logai-anomaly/src/runner.rs:159-170`).
+- Resolved alerts go to notifiers with `notify_resolved = true` that received the firing message (`current_value` and `expected_value` are null). Resolved sends are not retried.
+- Missed channels are also retried on ticks where the rule check fails, since they do not depend on the store.
+- No notifiers configured, or the alert is below every notifier's `min_severity`: log-only path unchanged (`crates/logai-anomaly/src/runner.rs:159-170`).
+- P4 edits the body of `from_config` once (it now calls `with_parts`), so P1 only swaps the client lines for the store. Adding fields to `ActiveAlert` needs two lines in the struct literal at `crates/logai-anomaly/tests/detection_test.rs:105-115` (P1's file, far from P1's edit spots); P4 adds them.
 
 ---
 
