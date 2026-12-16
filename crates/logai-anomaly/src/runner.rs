@@ -2,10 +2,11 @@ use crate::alerting::AlertEngine;
 use crate::config::{AnomalyConfig, load_config};
 use crate::detection::{Anomaly, AnomalyDetector};
 use crate::slack::SlackClient;
-use clickhouse::Client;
+use logai_store::LogStore;
 use std::collections::HashSet;
 use std::future::Future;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::{MissedTickBehavior, interval, timeout};
 use tracing::{error, info, warn};
@@ -32,21 +33,16 @@ impl AnomalyRunner {
     // Create a new runner from a config file path
     pub fn new<P: AsRef<Path>>(
         config_path: P,
-        clickhouse_url: &str,
+        store: Arc<dyn LogStore>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let config = load_config(config_path)?;
-        Ok(Self::from_config(config, clickhouse_url))
+        Ok(Self::from_config(config, store))
     }
 
     // Create a new runner from an already-loaded config
-    pub fn from_config(config: AnomalyConfig, clickhouse_url: &str) -> Self {
-        // Create ClickHouse client scoped to the logai database (same as logai-api/logai-worker)
-        let clickhouse = Client::default()
-            .with_url(clickhouse_url)
-            .with_database("logai");
-
+    pub fn from_config(config: AnomalyConfig, store: Arc<dyn LogStore>) -> Self {
         // Create components
-        let detector = AnomalyDetector::new(clickhouse);
+        let detector = AnomalyDetector::new(store);
         let mut alert_engine = AlertEngine::new();
 
         // Set per-rule cooldowns from config
@@ -226,7 +222,7 @@ mod tests {
     use super::*;
     use crate::config::Severity;
     use chrono::Utc;
-    use std::sync::Arc;
+    use logai_store::memory::MemoryStore;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
@@ -283,7 +279,7 @@ enabled = false
 webhook_url = ""
 "#;
         let config: AnomalyConfig = toml::from_str(toml_content).unwrap();
-        let mut runner = AnomalyRunner::from_config(config, "http://127.0.0.1:1");
+        let mut runner = AnomalyRunner::from_config(config, MemoryStore::new());
         runner.run_until(std::future::ready(())).await.unwrap();
     }
 
@@ -315,7 +311,7 @@ webhook_url = ""
 
         let webhook = format!("http://{addr}/webhook");
         let config = config_with_slack(true, &webhook, 10);
-        let mut runner = AnomalyRunner::from_config(config, "http://127.0.0.1:1");
+        let mut runner = AnomalyRunner::from_config(config, MemoryStore::new());
 
         // Tick 1: Slack returns 503 -> failure recorded, cooldown NOT burned
         let tick1 = runner
@@ -365,7 +361,7 @@ webhook_url = ""
     #[tokio::test]
     async fn test_disabled_slack_applies_cooldown_and_resolves_when_cleared() {
         let config = config_with_slack(false, "", 10);
-        let mut runner = AnomalyRunner::from_config(config, "http://127.0.0.1:1");
+        let mut runner = AnomalyRunner::from_config(config, MemoryStore::new());
 
         // Tick 1: logs alert and marks notified
         let tick1 = runner

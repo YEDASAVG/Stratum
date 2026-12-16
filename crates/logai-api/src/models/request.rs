@@ -16,6 +16,8 @@ pub struct SearchQuery {
     pub from: Option<i64>,
     pub to: Option<i64>,
     pub service: Option<String>,
+    /// Exact level, case-insensitive (for example "error"). Unknown: no results.
+    pub level: Option<String>,
 }
 
 fn default_limit() -> u64 {
@@ -32,6 +34,8 @@ pub struct RecentLogsQuery {
     pub limit: Option<u32>,
     pub service: Option<String>,
     pub level: Option<String>,
+    /// Keyword search on the message (every word must match).
+    pub q: Option<String>,
 }
 
 #[derive(Deserialize)]

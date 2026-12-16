@@ -1,28 +1,12 @@
-mod handlers;
-mod middleware;
-mod models;
-mod state;
-
-use axum::{
-    Router, middleware as axum_mw,
-    routing::{get, post},
+use logai_api::{AppState, DeploymentMode, NatsSink, full_router};
+use logai_embed::Embedder;
+use logai_rag::{JevClient, LlmProvider, OllamaClient, OllamaStatus, RagConfig, RagEngine};
+use logai_store_full::{
+    ClickHouseLogStore, DEFAULT_COLLECTION, DEFAULT_DATABASE, QdrantVectorStore, redact_urls,
 };
-use clickhouse::Client as ClickHouseClient;
-use fastembed::{EmbeddingModel, InitOptions, TextEmbedding};
-use logai_core::parser::{ApacheParser, NginxParser, ParserRegistry, ProxmoxParser, SyslogParser};
-use logai_rag::{
-    JevClient, LlmProvider, OllamaClient, OllamaStatus, RagConfig, RagEngine, Reranker,
-};
-use qdrant_client::Qdrant;
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::Arc;
 use std::time::Duration;
-use tower_http::cors::{Any, CorsLayer};
 use tracing::{info, warn};
-
-use handlers::*;
-use middleware::require_api_key;
-use state::AppState;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -58,35 +42,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::env::var("CLICKHOUSE_URL").unwrap_or_else(|_| "http://localhost:8123".to_string());
 
     // connect to NATS
-    info!("Connecting to NATS at {}...", nats_url);
-    let nats = async_nats::connect(&nats_url).await?;
+    info!("Connecting to NATS at {}...", redact_urls(&nats_url));
+    let sink = NatsSink::connect(&nats_url).await?;
     info!("Connected to NATS!");
 
-    // Connect to Qdrant
-    info!("Connecting to Qdrant at {}...", qdrant_url);
-    let qdrant = Qdrant::from_url(&qdrant_url).build()?;
-    info!("Connected to Qdrant!");
+    // The stores connect on first use. The worker creates the table and the
+    // collection (ensure_ready); the API never did.
+    let vectors = QdrantVectorStore::new(&qdrant_url, DEFAULT_COLLECTION)?;
+    info!(url = %redact_urls(&qdrant_url), collection = DEFAULT_COLLECTION, "Qdrant vector store configured");
+    let logs = ClickHouseLogStore::new(&clickhouse_url, DEFAULT_DATABASE);
+    info!(url = %redact_urls(&clickhouse_url), database = DEFAULT_DATABASE, "ClickHouse log store configured");
 
-    // Connect to ClickHouse
-    info!("Connecting to ClickHouse at {}...", clickhouse_url);
-    let clickhouse = ClickHouseClient::default()
-        .with_url(&clickhouse_url)
-        .with_database("logai");
-    info!("Connected to ClickHouse!");
-
-    // Load embedding model
+    // Load embedding model (blocks startup in Full, as before)
     info!("Loading embedding model...");
-    let model = TextEmbedding::try_new(InitOptions::new(EmbeddingModel::AllMiniLML6V2))?;
+    let embedder = Embedder::load(None).await?;
     info!("Model loaded!");
-
-    // Setup parser registry
-    info!("Setting up parser registry...");
-    let mut parser_registry = ParserRegistry::new();
-    parser_registry.register(Box::new(ApacheParser::new()));
-    parser_registry.register(Box::new(NginxParser::new()));
-    parser_registry.register(Box::new(SyslogParser::new()));
-    parser_registry.register(Box::new(ProxmoxParser::new()));
-    info!("Parsers registered: apache, nginx, syslog, proxmox");
 
     // Setup RAG engine (LLM_PROVIDER picks ollama, the default, or groq)
     info!(
@@ -95,7 +65,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "Setting up RAG engine..."
     );
     let rag_engine = RagEngine::new(rag_config);
-    let reranker = Reranker::new();
     info!("RAG engine ready!");
 
     let jev = match JevClient::from_env() {
@@ -109,45 +78,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
-    let state = Arc::new(AppState {
-        nats,
-        qdrant,
-        clickhouse,
-        model: Mutex::new(model),
-        parser_registry,
+    let state = Arc::new(AppState::new(
+        DeploymentMode::Full,
+        Arc::new(logs),
+        Arc::new(vectors),
+        Arc::new(sink),
+        embedder,
         rag_engine,
-        reranker,
         jev,
-        sessions: RwLock::new(HashMap::new()),
-        service_cache: RwLock::new(Default::default()),
-    });
+    ));
+    info!("Parsers registered: apache, nginx, syslog, proxmox");
 
-    //routes - protected routes with API key
-    let protected_routes = Router::new()
-        .route("/api/logs", post(ingest_log))
-        .route("/api/logs/raw", post(ingest_raw_log))
-        .route("/api/logs/recent", get(get_recent_logs))
-        .route("/api/search", get(search_logs))
-        .route("/api/ask", get(ask_logs))
-        .route("/api/chat", post(chat_logs))
-        .route("/api/session", get(get_session))
-        .route("/api/stats", get(get_stats))
-        .route("/api/alerts", get(get_alerts))
-        .route("/api/anomalies", get(get_anomalies))
-        .route("/api/services", get(get_services))
-        .layer(axum_mw::from_fn(require_api_key));
-
-    // Health endpoint without auth
-    let cors = CorsLayer::new()
-        .allow_origin(Any)
-        .allow_methods(Any)
-        .allow_headers(Any);
-
-    let app = Router::new()
-        .route("/health", get(|| async { "ok" }))
-        .merge(protected_routes)
-        .layer(cors)
-        .with_state(state);
+    let app = full_router(state);
 
     // Log if API key is enabled
     if std::env::var("LOGAI_API_KEY")
@@ -165,7 +107,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let addr = format!("0.0.0.0:{}", port);
     info!("Starting server on {}", addr);
 
-    let listener = tokio::net::TcpListener::bind(&addr).await.unwrap();
+    let listener = tokio::net::TcpListener::bind(&addr).await?;
     axum::serve(listener, app).await?;
 
     Ok(())

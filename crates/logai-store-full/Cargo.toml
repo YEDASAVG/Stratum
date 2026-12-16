@@ -1,0 +1,30 @@
+[package]
+name = "logai-store-full"
+version = "0.2.0"
+edition = "2024"
+description = "Full storage backends for Stratum: ClickHouse logs and Qdrant vectors"
+
+[dependencies]
+logai-core = { path = "../logai-core" }
+logai-store = { path = "../logai-store" }
+async-trait = "0.1"
+chrono = "0.4"
+clickhouse = { version = "0.14", features = ["lz4", "chrono", "uuid"] }
+qdrant-client = "1.13"
+# Only for `Code` and `Status` in error classification; same version as qdrant-client uses.
+tonic = { version = "0.12", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["time"] }
+tracing = "0.1"
+uuid = { version = "1", features = ["v4", "serde"] }
+# The id a v0.2.0 point (UUID id) reports, the same hash as
+# logai_embed::point_id_for_log. Kept here so the ClickHouse-only
+# anomaly runner does not link the embedding model.
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+
+[dev-dependencies]
+# Checks that legacy_point_id matches logai_embed::point_id_for_log.
+logai-embed = { path = "../logai-embed" }
+logai-store = { path = "../logai-store", features = ["conformance"] }
+tokio = { version = "1", features = ["full"] }

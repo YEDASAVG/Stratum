@@ -1,21 +1,23 @@
 use chrono::Utc;
-use clickhouse::Client;
 use logai_anomaly::alerting::{AlertEngine, AlertKey};
 use logai_anomaly::config::{Severity, load_config};
 use logai_anomaly::detection::{Anomaly, AnomalyDetector};
 use logai_anomaly::slack::SlackClient;
+use logai_store_full::{ClickHouseLogStore, DEFAULT_DATABASE};
+use std::sync::Arc;
 use uuid::Uuid;
 
 #[tokio::test]
 #[ignore = "requires a live ClickHouse instance on localhost:8123"]
 async fn test_detect_error_spike() {
     // Clickhouse connect
-    let client = Client::default()
-        .with_url("http://localhost:8123")
-        .with_database("logai");
+    let store = Arc::new(ClickHouseLogStore::new(
+        "http://localhost:8123",
+        DEFAULT_DATABASE,
+    ));
 
     // Detectoor banao
-    let detector = AnomalyDetector::new(client);
+    let detector = AnomalyDetector::new(store);
 
     // load config file
     let config = load_config("../../config/anomaly-rules.toml").expect("Failed to looad config");

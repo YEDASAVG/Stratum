@@ -2,10 +2,13 @@
 
 use crate::config::{Detection, Metric, Rule, Sensitivity, Severity};
 use chrono::{DateTime, Utc};
-use clickhouse::Client;
+use logai_store::{BucketQuery, LogStore};
+use std::sync::Arc;
 use uuid::Uuid;
 
 const STATISTICAL_WINDOW_MINUTES: u64 = 5;
+/// Baseline buckets: 5 minutes, aligned to the Unix epoch.
+const BASELINE_BUCKET_SECS: u32 = 300;
 const ZERO_STDDEV_MIN_THRESHOLD: f64 = 15.0;
 const ZERO_STDDEV_EPSILON: f64 = 1e-9;
 
@@ -49,14 +52,32 @@ pub struct Anomaly {
     pub detected_at: DateTime<Utc>, // when detected
 }
 
+impl From<Metric> for logai_store::Metric {
+    fn from(metric: Metric) -> Self {
+        match metric {
+            Metric::ErrorCount => logai_store::Metric::ErrorCount,
+            Metric::ErrorRate => logai_store::Metric::ErrorRate,
+            Metric::LogVolume => logai_store::Metric::LogVolume,
+        }
+    }
+}
+
+/// `now - minutes`, saturating instead of overflowing for huge windows.
+fn minutes_ago(now: DateTime<Utc>, minutes: u64) -> DateTime<Utc> {
+    let minutes = i64::try_from(minutes).unwrap_or(i64::MAX);
+    chrono::Duration::try_minutes(minutes)
+        .and_then(|d| now.checked_sub_signed(d))
+        .unwrap_or(DateTime::<Utc>::MIN_UTC)
+}
+
 // mian anomaly detector
 pub struct AnomalyDetector {
-    clickhouse: Client,
+    store: Arc<dyn LogStore>,
 }
 
 impl AnomalyDetector {
-    pub fn new(clickhouse: Client) -> Self {
-        Self { clickhouse }
+    pub fn new(store: Arc<dyn LogStore>) -> Self {
+        Self { store }
     }
 
     //check a single rule and return any detected anomalies
@@ -128,9 +149,7 @@ impl AnomalyDetector {
 
         if has_wildcard {
             // Get all unique services from logs
-            let query = "SELECT DISTINCT service FROM logs";
-            let services: Vec<String> = self.clickhouse.query(query).fetch_all::<String>().await?;
-            Ok(services)
+            Ok(self.store.services().await?)
         } else {
             // Return the specific services listed
             Ok(patterns.to_vec())
@@ -221,100 +240,50 @@ impl AnomalyDetector {
         }
     }
 
-    // get metric value from ClickHouse
+    // get metric value from the log store
     async fn get_metric(
         &self,
         service: &str,
         metric: Metric,
         minutes: u64,
     ) -> Result<f64, Box<dyn std::error::Error>> {
-        let query = match metric {
-            Metric::ErrorCount => {
-                "SELECT toFloat64(count(*)) \
-                 FROM logs \
-                 WHERE service = ? AND level = 'Error' AND timestamp > now() - INTERVAL ? MINUTE"
-            }
-            Metric::ErrorRate => {
-                "SELECT toFloat64(if(count(*) = 0, 0.0, countIf(level = 'Error') * 100.0 / count(*))) \
-                 FROM logs \
-                 WHERE service = ? AND timestamp > now() - INTERVAL ? MINUTE"
-            }
-            Metric::LogVolume => {
-                "SELECT toFloat64(count(*)) \
-                 FROM logs \
-                 WHERE service = ? AND timestamp > now() - INTERVAL ? MINUTE"
-            }
-        };
-
-        match self
-            .clickhouse
-            .query(query)
-            .bind(service)
-            .bind(minutes)
-            .fetch_one::<f64>()
-            .await
-        {
-            Ok(val) if val.is_finite() => Ok(val),
-            Ok(_) => Ok(0.0),
-            Err(clickhouse::error::Error::RowNotFound) => Ok(0.0),
-            Err(e) => Err(e.into()),
-        }
+        let since = minutes_ago(Utc::now(), minutes);
+        let val = self
+            .store
+            .metric_value(service, metric.into(), since)
+            .await?;
+        Ok(if val.is_finite() { val } else { 0.0 })
     }
 
-    // Get baseline avg and std deviation from ClickHouse across 5-minute buckets
+    // Get baseline avg and population std deviation across 5-minute buckets
     async fn get_baseline(
         &self,
         service: &str,
         metric: Metric,
         minutes: u64,
     ) -> Result<(f64, f64), Box<dyn std::error::Error>> {
-        let query = baseline_query(metric);
-
-        match self
-            .clickhouse
-            .query(query)
-            .bind(service)
-            .bind(minutes)
-            .fetch_one::<(f64, f64)>()
-            .await
-        {
-            Ok((avg, stddev)) => Ok((
-                if avg.is_finite() { avg } else { 0.0 },
-                if stddev.is_finite() { stddev } else { 0.0 },
-            )),
-            Err(clickhouse::error::Error::RowNotFound) => Ok((0.0, 0.0)),
-            Err(e) => Err(e.into()),
-        }
-    }
-}
-
-fn baseline_query(metric: Metric) -> &'static str {
-    match metric {
-        Metric::ErrorCount => {
-            "SELECT toFloat64(avg(val)), toFloat64(stddevPop(val)) FROM ( \
-                 SELECT toStartOfFiveMinutes(timestamp) AS bucket, countIf(level = 'Error') AS val \
-                 FROM logs \
-                 WHERE service = ? AND timestamp > now() - INTERVAL ? MINUTE \
-                 GROUP BY bucket \
-             )"
-        }
-        Metric::ErrorRate => {
-            "SELECT toFloat64(avg(val)), toFloat64(stddevPop(val)) FROM ( \
-                 SELECT toStartOfFiveMinutes(timestamp) AS bucket, \
-                        if(count(*) = 0, 0.0, countIf(level = 'Error') * 100.0 / count(*)) AS val \
-                 FROM logs \
-                 WHERE service = ? AND timestamp > now() - INTERVAL ? MINUTE \
-                 GROUP BY bucket \
-             )"
-        }
-        Metric::LogVolume => {
-            "SELECT toFloat64(avg(val)), toFloat64(stddevPop(val)) FROM ( \
-                 SELECT toStartOfFiveMinutes(timestamp) AS bucket, count(*) AS val \
-                 FROM logs \
-                 WHERE service = ? AND timestamp > now() - INTERVAL ? MINUTE \
-                 GROUP BY bucket \
-             )"
-        }
+        let stats = self
+            .store
+            .bucket_stats(&BucketQuery {
+                service: service.to_string(),
+                metric: metric.into(),
+                since: minutes_ago(Utc::now(), minutes),
+                bucket_secs: BASELINE_BUCKET_SECS,
+                skip_zero_buckets: false,
+            })
+            .await?;
+        Ok((
+            if stats.avg.is_finite() {
+                stats.avg
+            } else {
+                0.0
+            },
+            if stats.stddev_pop.is_finite() {
+                stats.stddev_pop
+            } else {
+                0.0
+            },
+        ))
     }
 }
 
@@ -458,17 +427,116 @@ mod tests {
     }
 
     #[test]
-    fn test_baseline_queries_use_five_minute_buckets() {
-        for metric in [Metric::ErrorCount, Metric::ErrorRate, Metric::LogVolume] {
-            let query = baseline_query(metric);
-            assert!(
-                query.contains("toStartOfFiveMinutes(timestamp)"),
-                "expected 5-minute buckets for {metric:?}, got: {query}"
-            );
-            assert!(
-                !query.contains("toStartOfMinute("),
-                "unexpected 1-minute bucket for {metric:?}, got: {query}"
-            );
+    fn config_metrics_map_to_store_metrics() {
+        assert_eq!(
+            logai_store::Metric::from(Metric::ErrorCount),
+            logai_store::Metric::ErrorCount
+        );
+        assert_eq!(
+            logai_store::Metric::from(Metric::ErrorRate),
+            logai_store::Metric::ErrorRate
+        );
+        assert_eq!(
+            logai_store::Metric::from(Metric::LogVolume),
+            logai_store::Metric::LogVolume
+        );
+    }
+
+    #[test]
+    fn minutes_ago_saturates() {
+        let now = Utc::now();
+        assert_eq!(minutes_ago(now, 5), now - chrono::Duration::minutes(5));
+        assert_eq!(minutes_ago(now, u64::MAX), DateTime::<Utc>::MIN_UTC);
+    }
+
+    // The 5-minute bucket SQL test moved to logai-store-full
+    // (bucket_query_uses_epoch_aligned_buckets). These run the detector
+    // against the in-memory store.
+
+    use logai_core::{LogEntry, LogLevel};
+    use logai_store::memory::MemoryStore;
+
+    fn entry(minutes_ago: i64, service: &str, level: LogLevel) -> LogEntry {
+        let ts = Utc::now() - chrono::Duration::minutes(minutes_ago);
+        LogEntry {
+            id: Uuid::new_v4(),
+            timestamp: ts,
+            level,
+            service: service.to_string(),
+            message: "m".to_string(),
+            raw: "m".to_string(),
+            trace_id: None,
+            span_id: None,
+            error_category: None,
+            fields: Default::default(),
+            ingested_at: ts,
         }
+    }
+
+    fn rule(toml_detection: &str, services: &str) -> Rule {
+        toml::from_str(&format!(
+            r#"
+name = "Test"
+enabled = true
+services = {services}
+
+[detection]
+{toml_detection}
+
+[alert]
+severity = "warning"
+cooldown_minutes = 5
+"#
+        ))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn threshold_rule_fires_per_service_from_the_store() {
+        let store = MemoryStore::new();
+        let mut entries: Vec<LogEntry> = (0..6).map(|_| entry(1, "api", LogLevel::Error)).collect();
+        entries.push(entry(1, "db", LogLevel::Error));
+        entries.push(entry(30, "api", LogLevel::Error)); // outside the window
+        store.insert_batch(&entries).await.unwrap();
+        let detector = AnomalyDetector::new(store);
+
+        let r = rule(
+            r#"type = "threshold"
+metric = "error_count"
+operator = ">"
+value = 5.0
+window_minutes = 5"#,
+            r#"["*"]"#,
+        );
+        let anomalies = detector.check_rule(&r).await.unwrap();
+        assert_eq!(anomalies.len(), 1);
+        assert_eq!(anomalies[0].service, "api");
+        assert_eq!(anomalies[0].current_value, 6.0);
+    }
+
+    #[tokio::test]
+    async fn statistical_rule_compares_against_bucket_baseline() {
+        let store = MemoryStore::new();
+        // Quiet baseline: one error in each of eight older 5-minute
+        // buckets, then a burst of 40 in the last minute.
+        let mut entries: Vec<LogEntry> = [12, 17, 22, 27, 32, 37, 42, 47]
+            .iter()
+            .map(|m| entry(*m, "api", LogLevel::Error))
+            .collect();
+        entries.extend((0..40).map(|_| entry(1, "api", LogLevel::Error)));
+        store.insert_batch(&entries).await.unwrap();
+        let detector = AnomalyDetector::new(store);
+
+        let r = rule(
+            r#"type = "statistical"
+metric = "error_count"
+sensitivity = "medium"
+baseline_window_minutes = 60"#,
+            r#"["api", "idle"]"#,
+        );
+        let anomalies = detector.check_rule(&r).await.unwrap();
+        assert_eq!(anomalies.len(), 1, "{anomalies:?}");
+        assert_eq!(anomalies[0].service, "api");
+        assert_eq!(anomalies[0].current_value, 40.0);
     }
 }

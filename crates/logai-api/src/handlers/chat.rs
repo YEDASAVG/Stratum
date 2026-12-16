@@ -4,18 +4,18 @@ use axum::{
     http::StatusCode,
 };
 use chrono::{DateTime, Utc};
-use qdrant_client::qdrant::{Condition, Filter, Range, ScrollPointsBuilder, SearchPointsBuilder};
+use logai_store::{LogQuery, Order, VectorFilter};
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Instant;
 use tracing::info;
 
-use crate::handlers::get_string;
+use crate::handlers::{embed_status, payload_json, row_json, store_status};
 use crate::models::{
     ApiError, CausalChainResponse, ChatApiResponse, ChatMessage, ChatRequest, SessionInfo,
     SessionQuery,
 };
-use crate::state::{AppState, COLLECTION_NAME, ChatSession, QueryIntent};
+use crate::state::{AppState, ChatSession, QueryIntent};
 
 // Import RAG's QueryIntent (different from our local one)
 use logai_rag::{JevClient, QueryIntent as RagQueryIntent};
@@ -189,72 +189,35 @@ pub async fn chat_logs(
             "Fetching fresh logs for causal query or new search"
         );
 
-        let query_vector = {
-            let mut model = state.model.lock().unwrap();
-            let embeddings = model
-                .embed(vec![analyzed.search_query.clone()], None)
-                .map_err(|e| ApiError::internal(e.to_string()))?;
-            embeddings
-                .into_iter()
-                .next()
-                .ok_or_else(|| ApiError::internal("No embedding"))?
-        };
+        let query_vector = state
+            .embedder
+            .embed_query(&analyzed.search_query)
+            .await
+            .map_err(|e| ApiError::new(embed_status(&e), e.to_string()))?;
 
-        let mut conditions = vec![];
         if let Some(from) = analyzed.from {
             info!(from = %from, "Time filter: FROM");
-            conditions.push(Condition::range(
-                "timestamp_unix",
-                Range {
-                    gte: Some(from.timestamp() as f64),
-                    ..Default::default()
-                },
-            ));
         }
         if let Some(to) = analyzed.to {
             info!(to = %to, "Time filter: TO");
-            conditions.push(Condition::range(
-                "timestamp_unix",
-                Range {
-                    lte: Some(to.timestamp() as f64),
-                    ..Default::default()
-                },
-            ));
         }
-        // Note: service/level filters removed - semantic search handles relevance
-
-        let filter = if conditions.is_empty() {
-            None
-        } else {
-            Some(Filter::must(conditions))
+        // Note: service/level filters left out on purpose - semantic search handles relevance
+        let filter = VectorFilter {
+            since: analyzed.from,
+            until: analyzed.to,
+            ..Default::default()
         };
 
-        let mut search_builder =
-            SearchPointsBuilder::new(COLLECTION_NAME, query_vector, 100).with_payload(true);
-        if let Some(f) = filter.clone() {
-            search_builder = search_builder.filter(f);
-        }
-
-        let results = state
-            .qdrant
-            .search_points(search_builder)
+        let hits = state
+            .vectors
+            .search(&query_vector, &filter, 100)
             .await
-            .map_err(|e| ApiError::internal(e.to_string()))?;
+            .map_err(|e| ApiError::new(store_status(&e), e.to_string()))?;
 
         // Build JSON log strings with full metadata for causal analysis
-        let logs_with_scores: Vec<(String, f32)> = results
-            .result
+        let logs_with_scores: Vec<(String, f32)> = hits
             .iter()
-            .map(|point| {
-                let payload = &point.payload;
-                let log_json = serde_json::json!({
-                    "timestamp": get_string(payload, "timestamp"),
-                    "level": get_string(payload, "level"),
-                    "service": get_string(payload, "service"),
-                    "message": get_string(payload, "message"),
-                });
-                (log_json.to_string(), point.score)
-            })
+            .map(|hit| (payload_json(&hit.payload), hit.score))
             .collect();
 
         info!(
@@ -279,45 +242,24 @@ pub async fn chat_logs(
             if let Some(effect_time) = effect_timestamp {
                 info!(effect_time = %effect_time, "Found effect timestamp, fetching 5-min window");
 
-                // Fetch all logs from (effect_time - 5 minutes) to effect_time
-                let window_start = effect_time.timestamp() - 300; // 5 minutes before
-                let window_end = effect_time.timestamp();
+                // The newest 200 logs from (effect_time - 5 minutes) to
+                // effect_time, read from the log store: every log, not only
+                // the ones that are semantically close.
+                let window = LogQuery {
+                    since: Some(effect_time - chrono::Duration::minutes(5)),
+                    until: Some(effect_time),
+                    limit: 200,
+                    order: Order::NewestFirst,
+                    ..Default::default()
+                };
+                let window_rows = state.logs.query(&window).await.map_err(|e| {
+                    ApiError::new(store_status(&e), format!("Time-window read failed: {e}"))
+                })?;
 
-                let time_filter = Filter::must(vec![Condition::range(
-                    "timestamp_unix",
-                    Range {
-                        gte: Some(window_start as f64),
-                        lte: Some(window_end as f64),
-                        ..Default::default()
-                    },
-                )]);
-
-                // Scroll to get ALL logs in the time window (not just semantically similar)
-                let scroll_request = ScrollPointsBuilder::new(COLLECTION_NAME)
-                    .filter(time_filter)
-                    .limit(200)
-                    .with_payload(true);
-
-                let scroll_result = state
-                    .qdrant
-                    .scroll(scroll_request)
-                    .await
-                    .map_err(|e| ApiError::internal(format!("Scroll failed: {}", e)))?;
-
-                let window_logs: Vec<(String, f32)> = scroll_result
-                    .result
+                // Give time-window logs a base score of 0.5
+                let window_logs: Vec<(String, f32)> = window_rows
                     .iter()
-                    .map(|point| {
-                        let payload = &point.payload;
-                        let log_json = serde_json::json!({
-                            "timestamp": get_string(payload, "timestamp"),
-                            "level": get_string(payload, "level"),
-                            "service": get_string(payload, "service"),
-                            "message": get_string(payload, "message"),
-                        });
-                        // Give time-window logs a base score of 0.5
-                        (log_json.to_string(), 0.5_f32)
-                    })
+                    .map(|row| (row_json(row), 0.5_f32))
                     .collect();
 
                 info!(

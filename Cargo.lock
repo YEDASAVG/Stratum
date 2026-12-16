@@ -667,6 +667,7 @@ dependencies = [
  "bnum",
  "bstr",
  "bytes",
+ "chrono",
  "cityhash-rs",
  "clickhouse-macros",
  "clickhouse-types",
@@ -681,6 +682,7 @@ dependencies = [
  "thiserror 2.0.18",
  "tokio",
  "url",
+ "uuid",
 ]
 
 [[package]]
@@ -2181,10 +2183,11 @@ name = "logai-anomaly"
 version = "0.2.0"
 dependencies = [
  "chrono",
- "clickhouse",
  "dotenv",
  "dotenvy",
  "logai-core",
+ "logai-store",
+ "logai-store-full",
  "reqwest 0.13.2",
  "serde",
  "serde_json",
@@ -2200,20 +2203,26 @@ name = "logai-api"
 version = "0.2.0"
 dependencies = [
  "async-nats",
+ "async-trait",
  "axum 0.8.8",
  "chrono",
- "clickhouse",
  "dotenvy",
- "fastembed",
+ "futures-util",
+ "http-body-util",
  "logai-core",
+ "logai-embed",
  "logai-rag",
- "qdrant-client",
+ "logai-store",
+ "logai-store-full",
  "serde",
  "serde_json",
+ "subtle",
  "tokio",
+ "tower 0.5.3",
  "tower-http",
  "tracing",
  "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]
@@ -2297,6 +2306,26 @@ dependencies = [
  "thiserror 2.0.18",
  "tokio",
  "uuid",
+]
+
+[[package]]
+name = "logai-store-full"
+version = "0.2.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "clickhouse",
+ "logai-core",
+ "logai-embed",
+ "logai-store",
+ "qdrant-client",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tonic",
+ "tracing",
+ "uuid",
+ "xxhash-rust",
 ]
 
 [[package]]

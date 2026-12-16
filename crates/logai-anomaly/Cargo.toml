@@ -6,6 +6,13 @@ edition = "2024"
 [[bin]]
 name = "anomaly-runner"
 path = "src/bin/anomaly-runner.rs"
+required-features = ["full"]
+
+[features]
+default = ["full"]
+# The anomaly-runner binary on ClickHouse. Stratum Lite uses the library with
+# default-features = false and passes its own LogStore.
+full = ["dep:logai-store-full"]
 
 [dependencies]
 # Core types
@@ -14,8 +21,9 @@ logai-core = { path = "../logai-core" }
 # Async runtime
 tokio = { version = "1.0", features = ["full"] }
 
-# ClickHouse client
-clickhouse = { version = "0.14", features = ["lz4"] }
+# Log storage interface; ClickHouse store for the Full binary
+logai-store = { path = "../logai-store" }
+logai-store-full = { path = "../logai-store-full", optional = true }
 
 # Serialization
 serde = { version = "1.0", features = ["derive"] }
@@ -40,3 +48,5 @@ uuid = { version = "1.0", features = ["v4", "serde"] }
 
 [dev-dependencies]
 dotenv = "0.15.0"
+logai-store = { path = "../logai-store", features = ["test-util"] }
+logai-store-full = { path = "../logai-store-full" }
