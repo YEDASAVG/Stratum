@@ -10,16 +10,21 @@
  *
  * Only the routes the dashboard uses are forwarded (see ROUTES). Everything
  * else, including log ingestion, gets a 404 or 405 and never reaches the API.
+ * Requests from other websites are refused (Sec-Fetch-Site and JSON checks),
+ * and DASHBOARD_ALLOWED_HOSTS can pin the accepted Host names.
  *
  * Environment (all read per request, on the server only):
- * - API_INTERNAL_URL      where the dashboard server reaches the API.
- *                         Default http://localhost:3000 (for `pnpm dev`).
- *                         Docker Compose sets http://api:3000.
- * - LOGAI_API_KEY         if set, sent to the API as the X-API-Key header.
- *                         It never reaches the browser.
- * - API_PROXY_TIMEOUT_MS  how long to wait for the API to start answering.
- *                         Default 120000 (chat answers from a local model
- *                         can be slow).
+ * - API_INTERNAL_URL         where the dashboard server reaches the API.
+ *                            Default http://localhost:3000 (for `pnpm dev`).
+ *                            Docker Compose sets http://api:3000.
+ * - LOGAI_API_KEY            if set, sent to the API as the X-API-Key header.
+ *                            It never reaches the browser.
+ * - API_PROXY_TIMEOUT_MS     how long to wait for the full API answer.
+ *                            Default 120000, maximum 300000 (the limit of
+ *                            Node's built-in fetch).
+ * - DASHBOARD_ALLOWED_HOSTS  optional comma list of host names (with an
+ *                            optional :port) the dashboard is opened by.
+ *                            Other Host headers get 403. Unset allows all.
  */
 
 import type { NextRequest } from "next/server"
@@ -29,17 +34,21 @@ export const runtime = "nodejs"
 
 const DEFAULT_API_INTERNAL_URL = "http://localhost:3000"
 const DEFAULT_TIMEOUT_MS = 120_000
-const MAX_BODY_BYTES = 64 * 1024
+// Node's built-in fetch gives up waiting for headers or body after 300s no
+// matter what we ask, so a longer setting could never work.
+const MAX_TIMEOUT_MS = 300_000
+const MAX_REQUEST_BYTES = 64 * 1024
+const MAX_RESPONSE_BYTES = 10 * 1024 * 1024
 
 // The only API calls the dashboard makes (see src/lib/api.ts).
 // Keys are normalised paths under /api; values are the allowed methods.
 // The upstream URL is built from the key, never from the raw request path.
 const ROUTES = new Map<string, readonly string[]>([
-  ["logs/recent", ["GET"]],
-  ["search", ["GET"]],
-  ["stats", ["GET"]],
-  ["anomalies", ["GET"]],
-  ["services", ["GET"]],
+  ["logs/recent", ["GET", "HEAD"]],
+  ["search", ["GET", "HEAD"]],
+  ["stats", ["GET", "HEAD"]],
+  ["anomalies", ["GET", "HEAD"]],
+  ["services", ["GET", "HEAD"]],
   ["chat", ["POST"]],
 ])
 
@@ -58,6 +67,16 @@ const DROP_RESPONSE = new Set([
   "content-length",
 ])
 
+// Warnings that should appear once per process, not on every request.
+const warned = new Set<string>()
+function warnOnce(id: string, message: string): void {
+  if (warned.has(id)) return
+  warned.add(id)
+  console.warn(`[api proxy] ${message}`)
+}
+
+class ResponseTooLarge extends Error {}
+
 function upstreamBase(): string {
   const raw = process.env.API_INTERNAL_URL?.trim() || DEFAULT_API_INTERNAL_URL
   return raw.replace(/\/+$/, "")
@@ -65,7 +84,53 @@ function upstreamBase(): string {
 
 function timeoutMs(): number {
   const parsed = Number(process.env.API_PROXY_TIMEOUT_MS)
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_TIMEOUT_MS
+  if (!Number.isFinite(parsed) || parsed <= 0) return DEFAULT_TIMEOUT_MS
+  if (parsed > MAX_TIMEOUT_MS) {
+    warnOnce(
+      "timeout-clamped",
+      `API_PROXY_TIMEOUT_MS=${parsed} is above the maximum of ${MAX_TIMEOUT_MS}; using ${MAX_TIMEOUT_MS}.`
+    )
+    return MAX_TIMEOUT_MS
+  }
+  return parsed
+}
+
+function allowedHosts(): string[] {
+  return (process.env.DASHBOARD_ALLOWED_HOSTS ?? "")
+    .split(",")
+    .map((entry) => entry.trim().toLowerCase())
+    .filter(Boolean)
+}
+
+/** Split "host:port" or "[v6]:port" into its host name and full form. */
+function parseHost(raw: string): { name: string; full: string } {
+  const full = raw.trim().toLowerCase()
+  const match = full.match(/^(\[[^\]]*\]|[^:]*)(?::\d+)?$/)
+  return { name: match ? match[1] : full, full }
+}
+
+/**
+ * True when the Host header is acceptable. An entry with a port must match
+ * host and port exactly; an entry without one matches any port.
+ */
+function hostAllowed(hostHeader: string | null): boolean {
+  const list = allowedHosts()
+  if (list.length === 0) {
+    if (process.env.LOGAI_API_KEY) {
+      warnOnce(
+        "no-host-list",
+        "LOGAI_API_KEY is set but DASHBOARD_ALLOWED_HOSTS is empty. Set it to the host names you open the dashboard with, to block DNS rebinding."
+      )
+    }
+    return true
+  }
+  if (!hostHeader) return false
+  const host = parseHost(hostHeader)
+  return list.some((entry) => {
+    const wanted = parseHost(entry)
+    const hasPort = wanted.full !== wanted.name
+    return hasPort ? wanted.full === host.full : wanted.name === host.name
+  })
 }
 
 function jsonError(
@@ -111,26 +176,22 @@ function routeKey(rawPathname: string): string | null {
   return segments.slice(1).join("/")
 }
 
-/** Read the request body, giving up once it passes MAX_BODY_BYTES. */
-async function readLimitedBody(
-  request: NextRequest
-): Promise<ArrayBuffer | "too-large"> {
-  const declared = Number(request.headers.get("content-length"))
-  if (Number.isFinite(declared) && declared > MAX_BODY_BYTES) {
-    return "too-large"
-  }
-  if (!request.body) return new ArrayBuffer(0)
-
-  const reader = request.body.getReader()
+/** Read a body stream in full, or give up once it passes `limit` bytes. */
+async function readLimited(
+  stream: ReadableStream<Uint8Array> | null,
+  limit: number
+): Promise<ArrayBuffer | null> {
+  if (!stream) return new ArrayBuffer(0)
+  const reader = stream.getReader()
   const chunks: Uint8Array[] = []
   let total = 0
   for (;;) {
     const { done, value } = await reader.read()
     if (done) break
     total += value.byteLength
-    if (total > MAX_BODY_BYTES) {
-      await reader.cancel()
-      return "too-large"
+    if (total > limit) {
+      await reader.cancel().catch(() => {})
+      return null
     }
     chunks.push(value)
   }
@@ -143,6 +204,22 @@ async function readLimitedBody(
   return body.buffer as ArrayBuffer
 }
 
+function isJson(contentType: string | null): boolean {
+  if (!contentType) return false
+  const mediaType = contentType.split(";")[0].trim().toLowerCase()
+  return mediaType === "application/json"
+}
+
+/** True for errors that mean the API was too slow, not unreachable. */
+function isTimeoutError(err: unknown): boolean {
+  const cause = (err as { cause?: { code?: string } })?.cause
+  return (
+    cause?.code === "UND_ERR_HEADERS_TIMEOUT" ||
+    cause?.code === "UND_ERR_BODY_TIMEOUT" ||
+    (err as { name?: string })?.name === "TimeoutError"
+  )
+}
+
 function buildResponseHeaders(incoming: Headers): Headers {
   const headers = new Headers()
   incoming.forEach((value, key) => {
@@ -153,6 +230,19 @@ function buildResponseHeaders(incoming: Headers): Headers {
 }
 
 async function proxy(request: NextRequest): Promise<Response> {
+  // Refuse calls made by other websites. Browsers send Sec-Fetch-Site on
+  // every request; "none" means the user typed the URL. Tools like curl
+  // and very old browsers send nothing, which is allowed.
+  const fetchSite = request.headers.get("sec-fetch-site")
+  if (fetchSite && fetchSite !== "same-origin" && fetchSite !== "none") {
+    return jsonError(403, "Cross-site requests are not allowed")
+  }
+
+  // Block DNS rebinding: only answer to the host names we were told about.
+  if (!hostAllowed(request.headers.get("host"))) {
+    return jsonError(403, "Host not allowed")
+  }
+
   // Use the path exactly as the browser sent it, before any routing.
   const key = routeKey(new URL(request.url).pathname)
   const allowed = key === null ? undefined : ROUTES.get(key)
@@ -165,6 +255,8 @@ async function proxy(request: NextRequest): Promise<Response> {
 
   const target = new URL(`${upstreamBase()}/api/${key}`)
   target.search = request.nextUrl.search
+  // Logged on errors. The query string can hold search terms, so leave it out.
+  const label = `${request.method} /api/${key}`
 
   // Forward only what the API needs. The key comes from the server env, so
   // a browser can never pick its own.
@@ -174,29 +266,35 @@ async function proxy(request: NextRequest): Promise<Response> {
 
   let body: ArrayBuffer | undefined
   if (request.method === "POST") {
-    const read = await readLimitedBody(request)
-    if (read === "too-large") {
+    // Only real JSON. A form or a typeless body can be sent cross-site
+    // without a preflight, so it must never be accepted.
+    const contentType = request.headers.get("content-type")
+    if (!isJson(contentType)) {
+      return jsonError(415, "Content-Type must be application/json")
+    }
+    const declared = Number(request.headers.get("content-length"))
+    const read =
+      Number.isFinite(declared) && declared > MAX_REQUEST_BYTES
+        ? null
+        : await readLimited(request.body, MAX_REQUEST_BYTES)
+    if (read === null) {
       return jsonError(
         413,
-        `Request body is larger than ${MAX_BODY_BYTES / 1024} KB`
+        `Request body is larger than ${MAX_REQUEST_BYTES / 1024} KB`
       )
     }
     body = read
-    headers.set(
-      "Content-Type",
-      request.headers.get("content-type") || "application/json"
-    )
+    headers.set("Content-Type", contentType as string)
   }
 
-  // The timeout covers waiting for the API to start answering. The upstream
-  // call also stops if the browser goes away.
+  // One time limit covers the whole exchange: connecting, waiting for the
+  // answer and reading its body. It also stops if the browser goes away.
   const timeout = new AbortController()
   const timer = setTimeout(() => timeout.abort(), timeoutMs())
   const signal = AbortSignal.any([request.signal, timeout.signal])
 
-  let upstream: Response
   try {
-    upstream = await fetch(target, {
+    const upstream = await fetch(target, {
       method: request.method,
       headers,
       body,
@@ -204,26 +302,41 @@ async function proxy(request: NextRequest): Promise<Response> {
       cache: "no-store",
       signal,
     })
+    // Every API answer is small JSON, so read it in full here, inside the
+    // time limit, instead of streaming a body that could stall forever.
+    const data =
+      request.method === "HEAD"
+        ? null
+        : await readLimited(upstream.body, MAX_RESPONSE_BYTES)
+    if (request.method !== "HEAD" && data === null) {
+      throw new ResponseTooLarge()
+    }
+    return new Response(data, {
+      status: upstream.status,
+      statusText: upstream.statusText,
+      headers: buildResponseHeaders(upstream.headers),
+    })
   } catch (err) {
-    if (timeout.signal.aborted) {
-      console.error(`[api proxy] ${request.method} ${target} timed out`)
+    if (err instanceof ResponseTooLarge) {
+      console.error(`[api proxy] ${label} answer was over 10 MB`)
+      return jsonError(502, "The Stratum API answer was too large")
+    }
+    if (timeout.signal.aborted || isTimeoutError(err)) {
+      console.error(`[api proxy] ${label} timed out`)
       return jsonError(504, "The Stratum API took too long to respond")
     }
     if (request.signal.aborted) {
       // The browser disconnected. Nobody is waiting for this response.
       return new Response(null, { status: 499 })
     }
-    console.error(`[api proxy] ${request.method} ${target} failed:`, err)
+    const cause = (err as { cause?: { code?: string } })?.cause?.code
+    console.error(
+      `[api proxy] ${label} failed: ${cause ?? (err as Error)?.name ?? "error"}`
+    )
     return jsonError(502, "The Stratum API is unreachable")
   } finally {
     clearTimeout(timer)
   }
-
-  return new Response(upstream.body, {
-    status: upstream.status,
-    statusText: upstream.statusText,
-    headers: buildResponseHeaders(upstream.headers),
-  })
 }
 
 export {

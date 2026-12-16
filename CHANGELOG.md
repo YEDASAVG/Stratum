@@ -11,6 +11,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Security
 - The dashboard only forwards the API calls it uses (reading logs, search, stats, anomalies, services and chat). Log ingestion and every other route return 404 or 405 through port 3001, and chat requests over 64 KB are refused ([#12](https://github.com/YEDASAVG/Stratum/issues/12)).
+- Other websites cannot use the dashboard to reach the API: cross-site requests get a 403 and chat only accepts `application/json` ([#12](https://github.com/YEDASAVG/Stratum/issues/12)).
+- New optional `DASHBOARD_ALLOWED_HOSTS` setting: the dashboard refuses requests for any other host name, which blocks DNS rebinding ([#12](https://github.com/YEDASAVG/Stratum/issues/12)).
 
 ### Changed
 - The dashboard Docker image pins pnpm 10.8.1 instead of the latest release, for reproducible builds.

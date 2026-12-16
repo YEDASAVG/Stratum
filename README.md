@@ -441,8 +441,10 @@ No host setting is needed. Open `http://your-server:3001` from any machine and t
 - Port **3000** (the API) only needs to be reachable for the `logai` CLI and for apps sending logs. You can firewall it if nothing outside the server uses it.
 - The dashboard only forwards what it needs: reading logs, search, stats, anomalies, services and chat. Sending logs (`POST /api/logs`, `/api/logs/raw`) is not possible through port 3001.
 - If you set `LOGAI_API_KEY`, the dashboard adds it to those calls for you. The key never reaches the browser, but anyone who can open the dashboard can read your logs and use chat, so keep port 3001 private or put it behind your own login.
-- Chat waits up to 120 seconds for an answer. Raise `API_PROXY_TIMEOUT_MS` (in milliseconds) if a slow local model needs longer.
-- Advanced: to make the browser call a separate API directly, build the dashboard with `NEXT_PUBLIC_API_URL` set (for example `docker build --build-arg NEXT_PUBLIC_API_URL=https://api.example.com/api ./dashboard`). It is fixed at build time.
+- Other websites cannot use the dashboard's API calls: cross-site requests and chat requests that are not JSON are refused.
+- Set `DASHBOARD_ALLOWED_HOSTS` to the names you open the dashboard with (for example `DASHBOARD_ALLOWED_HOSTS=stratum.lan,192.168.1.100:3001`). Requests for any other host name get a 403, which blocks DNS rebinding attacks. An entry without a port matches any port. Leave it empty to allow all; the dashboard logs a warning if `LOGAI_API_KEY` is set and this list is empty.
+- Chat waits up to 120 seconds for an answer. Raise `API_PROXY_TIMEOUT_MS` (in milliseconds, maximum 300000) if a slow local model needs longer.
+- Advanced: to make the browser call a separate API directly, build the dashboard with `NEXT_PUBLIC_API_URL` set (for example `docker build --build-arg NEXT_PUBLIC_API_URL=https://api.example.com/api ./dashboard`). It is fixed at build time. This mode cannot work with `LOGAI_API_KEY` set, because the browser has no key.
 
 ### Option 1: Cloud LLM (Groq - Free Tier)
 

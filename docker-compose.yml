@@ -165,6 +165,8 @@ services:
       # Sent to the API as X-API-Key when set. Stays on the server.
       - LOGAI_API_KEY=${LOGAI_API_KEY:-}
       - API_PROXY_TIMEOUT_MS=${API_PROXY_TIMEOUT_MS:-120000}
+      # Optional host names the dashboard answers to (blocks DNS rebinding).
+      - DASHBOARD_ALLOWED_HOSTS=${DASHBOARD_ALLOWED_HOSTS:-}
     depends_on:
       api:
         condition: service_healthy
