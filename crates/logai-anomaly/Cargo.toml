@@ -3,6 +3,10 @@ name = "logai-anomaly"
 version = "0.1.0"
 edition = "2024"
 
+[[bin]]
+name = "anomaly-runner"
+path = "src/bin/anomaly-runner.rs"
+
 [dependencies]
 # Core types
 logai-core = { path = "../logai-core" }
@@ -26,6 +30,10 @@ chrono = { version = "0.4", features = ["serde"] }
 
 # Logging
 tracing = "0.1"
+tracing-subscriber = "0.3"
+
+# Environment variables
+dotenvy = "0.15"
 
 # UUID for alert IDs
 uuid = { version = "1.0", features = ["v4", "serde"] }

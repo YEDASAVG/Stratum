@@ -1,9 +1,40 @@
 //! Statistical anomaly detection logic
 
-use crate::config::{Detection, Metric, Rule, Severity};
+use crate::config::{Detection, Metric, Rule, Sensitivity, Severity};
 use chrono::{DateTime, Utc};
 use clickhouse::Client;
 use uuid::Uuid;
+
+const STATISTICAL_WINDOW_MINUTES: u64 = 5;
+const ZERO_STDDEV_MIN_THRESHOLD: f64 = 15.0;
+const ZERO_STDDEV_EPSILON: f64 = 1e-9;
+
+/// Compute the statistical spike threshold and whether `current` breaches it.
+///
+/// When the baseline has variance (`stddev > ZERO_STDDEV_EPSILON`), the threshold is
+/// `avg + sigma * stddev`. When the baseline is flat (`stddev <= ZERO_STDDEV_EPSILON`,
+/// e.g. constant-rate traffic or a single bucket), require a relative increase over
+/// the mean (`avg * sigma`) with a minimum floor (`ZERO_STDDEV_MIN_THRESHOLD`) so
+/// steady services do not fire and quiet services do not alert on small noise.
+pub fn evaluate_statistical_threshold(
+    current: f64,
+    avg: f64,
+    stddev: f64,
+    sensitivity: Sensitivity,
+) -> (bool, f64) {
+    if !current.is_finite() || !avg.is_finite() || !stddev.is_finite() {
+        return (false, 0.0);
+    }
+
+    let sigma = sensitivity.to_sigma();
+    let threshold = if stddev > ZERO_STDDEV_EPSILON {
+        avg + (sigma * stddev)
+    } else {
+        (avg.max(0.0) * sigma).max(ZERO_STDDEV_MIN_THRESHOLD)
+    };
+
+    (current > threshold, threshold)
+}
 
 // represnts a detected anomaly
 #[derive(Debug, Clone)]
@@ -106,33 +137,27 @@ impl AnomalyDetector {
         }
     }
 
-    /// Statistical detection: check if current value exceeds baseline + (sigma + stddev)
+    /// Statistical detection: check if current 5-minute value exceeds the baseline threshold
     async fn check_statistical(
         &self,
         rule: &Rule,
         service: &str,
         metric: Metric,
-        sensitivity: crate::config::Sensitivity,
+        sensitivity: Sensitivity,
         baseline_windows_minutes: u64,
     ) -> Result<Option<Anomaly>, Box<dyn std::error::Error>> {
-        // Get current value (last 5 minutes)
-        let current = self.get_metric(service, metric, 5).await?;
+        // Get current value (last 5 minutes, matching the 5-minute baseline buckets)
+        let current = self
+            .get_metric(service, metric, STATISTICAL_WINDOW_MINUTES)
+            .await?;
 
-        // get baseline (avg and stddev)
+        // get baseline (avg and stddev across 5-minute buckets)
         let (avg, stddev) = self
             .get_baseline(service, metric, baseline_windows_minutes)
             .await?;
 
-        // calculate threshold
-        let sigma = sensitivity.to_sigma();
-        let threshold = avg + (sigma * stddev);
-
-        // check if anomaly
-        let is_anomaly = if stddev > 0.0 {
-            current > threshold
-        } else {
-            current > 15.0
-        };
+        let (is_anomaly, threshold) =
+            evaluate_statistical_threshold(current, avg, stddev, sensitivity);
 
         if is_anomaly {
             let message = format!(
@@ -196,7 +221,7 @@ impl AnomalyDetector {
         }
     }
 
-    // get metric value from clickhouese
+    // get metric value from ClickHouse
     async fn get_metric(
         &self,
         service: &str,
@@ -205,68 +230,91 @@ impl AnomalyDetector {
     ) -> Result<f64, Box<dyn std::error::Error>> {
         let query = match metric {
             Metric::ErrorCount => {
-                format!(
-                    "SELECT toFloat64(count(*)) FROM logs WHERE service = '{}' AND level = 'Error' AND timestamp > now() - INTERVAL {} MINUTE",
-                    service, minutes
-                )
+                "SELECT toFloat64(count(*)) \
+                 FROM logs \
+                 WHERE service = ? AND level = 'Error' AND timestamp > now() - INTERVAL ? MINUTE"
             }
             Metric::ErrorRate => {
-                format!(
-                    "SELECT countIf(level = 'Error') * 100.0 / count(*) FROM logs WHERE service = '{}' AND timestamp > now() - INTERVAL {} MINUTE",
-                    service, minutes
-                )
+                "SELECT toFloat64(if(count(*) = 0, 0.0, countIf(level = 'Error') * 100.0 / count(*))) \
+                 FROM logs \
+                 WHERE service = ? AND timestamp > now() - INTERVAL ? MINUTE"
             }
             Metric::LogVolume => {
-                format!(
-                    "SELECT toFloat64(count(*)) FROM logs WHERE service = '{}' AND timestamp > now() - INTERVAL {} MINUTE",
-                    service, minutes
-                )
+                "SELECT toFloat64(count(*)) \
+                 FROM logs \
+                 WHERE service = ? AND timestamp > now() - INTERVAL ? MINUTE"
             }
         };
 
-        let result: f64 = self
+        match self
             .clickhouse
-            .query(&query)
-            .fetch_one()
+            .query(query)
+            .bind(service)
+            .bind(minutes)
+            .fetch_one::<f64>()
             .await
-            .unwrap_or(0.0);
-
-        Ok(result)
+        {
+            Ok(val) if val.is_finite() => Ok(val),
+            Ok(_) => Ok(0.0),
+            Err(clickhouse::error::Error::RowNotFound) => Ok(0.0),
+            Err(e) => Err(e.into()),
+        }
     }
 
-    // Get baseline avg and std deviation from clikchouse
+    // Get baseline avg and std deviation from ClickHouse across 5-minute buckets
     async fn get_baseline(
         &self,
         service: &str,
         metric: Metric,
         minutes: u64,
     ) -> Result<(f64, f64), Box<dyn std::error::Error>> {
-        let inner_select = match metric {
-            Metric::ErrorCount => "countIf(level = 'Error') as val",
-            Metric::ErrorRate => "countIf(level = 'Error') * 100.0 / count(*) as val",
-            Metric::LogVolume => "count(*) as val",
-        };
-        let query = format!(
-            "SELECT avg(val) as avg_val, stddevPop(val) as stddev_val FROM (
-                SELECT 
-                    toStartOfMinute(timestamp) as minute,
-                    {}
-                FROM logs
-                WHERE service = '{}'
-                AND timestamp > now() - INTERVAL {} MINUTE
-                GROUP BY minute
-            )",
-            inner_select, service, minutes
-        );
-        // this return two values: avg and stddev
-        let result: (f64, f64) = self
-            .clickhouse
-            .query(&query)
-            .fetch_one()
-            .await
-            .unwrap_or((0.0, 0.0));
+        let query = baseline_query(metric);
 
-        Ok(result)
+        match self
+            .clickhouse
+            .query(query)
+            .bind(service)
+            .bind(minutes)
+            .fetch_one::<(f64, f64)>()
+            .await
+        {
+            Ok((avg, stddev)) => Ok((
+                if avg.is_finite() { avg } else { 0.0 },
+                if stddev.is_finite() { stddev } else { 0.0 },
+            )),
+            Err(clickhouse::error::Error::RowNotFound) => Ok((0.0, 0.0)),
+            Err(e) => Err(e.into()),
+        }
+    }
+}
+
+fn baseline_query(metric: Metric) -> &'static str {
+    match metric {
+        Metric::ErrorCount => {
+            "SELECT toFloat64(avg(val)), toFloat64(stddevPop(val)) FROM ( \
+                 SELECT toStartOfFiveMinutes(timestamp) AS bucket, countIf(level = 'Error') AS val \
+                 FROM logs \
+                 WHERE service = ? AND timestamp > now() - INTERVAL ? MINUTE \
+                 GROUP BY bucket \
+             )"
+        }
+        Metric::ErrorRate => {
+            "SELECT toFloat64(avg(val)), toFloat64(stddevPop(val)) FROM ( \
+                 SELECT toStartOfFiveMinutes(timestamp) AS bucket, \
+                        if(count(*) = 0, 0.0, countIf(level = 'Error') * 100.0 / count(*)) AS val \
+                 FROM logs \
+                 WHERE service = ? AND timestamp > now() - INTERVAL ? MINUTE \
+                 GROUP BY bucket \
+             )"
+        }
+        Metric::LogVolume => {
+            "SELECT toFloat64(avg(val)), toFloat64(stddevPop(val)) FROM ( \
+                 SELECT toStartOfFiveMinutes(timestamp) AS bucket, count(*) AS val \
+                 FROM logs \
+                 WHERE service = ? AND timestamp > now() - INTERVAL ? MINUTE \
+                 GROUP BY bucket \
+             )"
+        }
     }
 }
 
@@ -289,5 +337,138 @@ fn operator_symbol(op: &crate::config::Operator) -> &'static str {
         Operator::GreaterOrEqual => ">=",
         Operator::LessOrEqual => "<=",
         Operator::Equal => "==",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_statistical_threshold_with_positive_stddev() {
+        // avg=10, stddev=2 -> thresholds: High=13, Medium=14, Low=16
+        assert_eq!(
+            evaluate_statistical_threshold(14.0, 10.0, 2.0, Sensitivity::Medium),
+            (false, 14.0)
+        );
+        assert_eq!(
+            evaluate_statistical_threshold(14.1, 10.0, 2.0, Sensitivity::Medium),
+            (true, 14.0)
+        );
+        assert_eq!(
+            evaluate_statistical_threshold(13.5, 10.0, 2.0, Sensitivity::High),
+            (true, 13.0)
+        );
+        assert_eq!(
+            evaluate_statistical_threshold(15.5, 10.0, 2.0, Sensitivity::Low),
+            (false, 16.0)
+        );
+        assert_eq!(
+            evaluate_statistical_threshold(16.5, 10.0, 2.0, Sensitivity::Low),
+            (true, 16.0)
+        );
+    }
+
+    #[test]
+    fn test_statistical_zero_stddev_constant_rate_does_not_fire() {
+        // Steady 20/5m service should not alert at 20 or even 40 (Medium requires > 2x = 40)
+        assert_eq!(
+            evaluate_statistical_threshold(20.0, 20.0, 0.0, Sensitivity::Medium),
+            (false, 40.0)
+        );
+        assert_eq!(
+            evaluate_statistical_threshold(40.0, 20.0, 0.0, Sensitivity::Medium),
+            (false, 40.0)
+        );
+        assert_eq!(
+            evaluate_statistical_threshold(41.0, 20.0, 0.0, Sensitivity::Medium),
+            (true, 40.0)
+        );
+
+        // Drops below a constant baseline should never fire as a spike
+        assert_eq!(
+            evaluate_statistical_threshold(50.0, 100.0, 0.0, Sensitivity::Medium),
+            (false, 200.0)
+        );
+
+        // Sensitivity scales relative multiplier: High=1.5x, Low=3.0x
+        assert_eq!(
+            evaluate_statistical_threshold(151.0, 100.0, 0.0, Sensitivity::High),
+            (true, 150.0)
+        );
+        assert_eq!(
+            evaluate_statistical_threshold(250.0, 100.0, 0.0, Sensitivity::Low),
+            (false, 300.0)
+        );
+        assert_eq!(
+            evaluate_statistical_threshold(301.0, 100.0, 0.0, Sensitivity::Low),
+            (true, 300.0)
+        );
+    }
+
+    #[test]
+    fn test_statistical_zero_stddev_uses_minimum_floor_for_quiet_services() {
+        // Baseline of 0 errors: small counts stay below the floor (15), real spike fires
+        assert_eq!(
+            evaluate_statistical_threshold(0.0, 0.0, 0.0, Sensitivity::Medium),
+            (false, 15.0)
+        );
+        assert_eq!(
+            evaluate_statistical_threshold(15.0, 0.0, 0.0, Sensitivity::Medium),
+            (false, 15.0)
+        );
+        assert_eq!(
+            evaluate_statistical_threshold(16.0, 0.0, 0.0, Sensitivity::Medium),
+            (true, 15.0)
+        );
+
+        // Very low constant baseline (avg=1) also uses the minimum floor so 1 -> 3 does not spam
+        assert_eq!(
+            evaluate_statistical_threshold(3.0, 1.0, 0.0, Sensitivity::Medium),
+            (false, 15.0)
+        );
+        assert_eq!(
+            evaluate_statistical_threshold(16.0, 1.0, 0.0, Sensitivity::Medium),
+            (true, 15.0)
+        );
+    }
+
+    #[test]
+    fn test_statistical_near_zero_stddev_floating_point_noise_treated_as_flat() {
+        assert_eq!(
+            evaluate_statistical_threshold(100.5, 100.0, 1e-12, Sensitivity::Medium),
+            (false, 200.0)
+        );
+    }
+
+    #[test]
+    fn test_statistical_non_finite_inputs_do_not_fire() {
+        assert_eq!(
+            evaluate_statistical_threshold(f64::NAN, 10.0, 2.0, Sensitivity::Medium),
+            (false, 0.0)
+        );
+        assert_eq!(
+            evaluate_statistical_threshold(50.0, f64::INFINITY, 2.0, Sensitivity::Medium),
+            (false, 0.0)
+        );
+        assert_eq!(
+            evaluate_statistical_threshold(50.0, 10.0, f64::NAN, Sensitivity::Medium),
+            (false, 0.0)
+        );
+    }
+
+    #[test]
+    fn test_baseline_queries_use_five_minute_buckets() {
+        for metric in [Metric::ErrorCount, Metric::ErrorRate, Metric::LogVolume] {
+            let query = baseline_query(metric);
+            assert!(
+                query.contains("toStartOfFiveMinutes(timestamp)"),
+                "expected 5-minute buckets for {metric:?}, got: {query}"
+            );
+            assert!(
+                !query.contains("toStartOfMinute("),
+                "unexpected 1-minute bucket for {metric:?}, got: {query}"
+            );
+        }
     }
 }
