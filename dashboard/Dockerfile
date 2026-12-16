@@ -8,8 +8,8 @@ FROM node:22-alpine AS deps
 
 WORKDIR /app
 
-# Install pnpm
-RUN corepack enable && corepack prepare pnpm@latest --activate
+# Install pnpm (pinned to packageManager in package.json)
+RUN corepack enable && corepack prepare pnpm@10.8.1 --activate
 
 # Copy package files
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
@@ -24,15 +24,21 @@ FROM node:22-alpine AS builder
 
 WORKDIR /app
 
-# Install pnpm
-RUN corepack enable && corepack prepare pnpm@latest --activate
+# Install pnpm (pinned to packageManager in package.json)
+RUN corepack enable && corepack prepare pnpm@10.8.1 --activate
 
 # Copy dependencies from deps stage
 COPY --from=deps /app/node_modules ./node_modules
 COPY . .
 
-# Set API URL for build time (will be overridden at runtime)
-ENV NEXT_PUBLIC_API_URL=http://localhost:3000/api
+# Nothing host-specific is baked into the image. The browser calls the
+# dashboard's own /api routes, and the dashboard server forwards them to
+# API_INTERNAL_URL, which is read at runtime.
+#
+# Optional: build an image whose browser code calls a separate API directly,
+# e.g. docker build --build-arg NEXT_PUBLIC_API_URL=https://api.example.com/api
+ARG NEXT_PUBLIC_API_URL=
+ENV NEXT_PUBLIC_API_URL=${NEXT_PUBLIC_API_URL}
 
 # Build the application
 RUN pnpm build
@@ -43,9 +49,6 @@ RUN pnpm build
 FROM node:22-alpine AS runner
 
 WORKDIR /app
-
-# Install pnpm
-RUN corepack enable && corepack prepare pnpm@latest --activate
 
 ENV NODE_ENV=production
 ENV NEXT_TELEMETRY_DISABLED=1

@@ -230,9 +230,11 @@ docker compose -f docker-compose.dev.yml up -d
 # Run Rust backend locally
 ./dev.sh
 
-# Run frontend locally
+# Run frontend locally (http://localhost:3001)
 cd dashboard && pnpm dev
 ```
+
+The dashboard forwards `/api` calls to the API at `http://localhost:3000` by default. To change that, or to pass `LOGAI_API_KEY`, copy `dashboard/.env.example` to `dashboard/.env.local` and edit it.
 
 ### CLI Commands
 
@@ -433,14 +435,18 @@ Create a `.env` file (or run `./setup.sh` which does this for you).
 
 ### Remote Deployment (Server/VPS)
 
-If you're deploying Stratum on a remote server (not localhost), set your server's IP:
+No host setting is needed. Open `http://your-server:3001` from any machine and the dashboard works.
 
-```bash
-# In your .env file
-STRATUM_HOST=192.168.1.100  # or your-domain.com
-```
-
-This ensures the dashboard can connect to the API from your browser.
+- The browser only talks to the dashboard on port **3001**. The dashboard server forwards API calls to the API over the Docker network.
+- Port **3000** (the API) only needs to be reachable for the `logai` CLI and for apps sending logs. You can firewall it if nothing outside the server uses it.
+- The dashboard only forwards what it needs: reading logs, search, stats, anomalies, services and chat. Sending logs (`POST /api/logs`, `/api/logs/raw`) is not possible through port 3001.
+- If you set `LOGAI_API_KEY`, the dashboard adds it to those calls for you. The key never reaches the browser, but anyone who can open the dashboard can read your logs and use chat, so keep port 3001 private or put it behind your own login.
+- Other websites cannot use the dashboard's API calls: cross-site requests and chat requests that are not JSON are refused.
+- Set `DASHBOARD_ALLOWED_HOSTS` to the names you open the dashboard with (for example `DASHBOARD_ALLOWED_HOSTS=stratum.lan,192.168.1.100:3001`). Requests for any other host name get a 403, which blocks DNS rebinding attacks. An entry without a port matches any port. Leave it empty to allow all; the dashboard logs a warning if `LOGAI_API_KEY` is set and this list is empty.
+  - IPv6 addresses must use brackets, for example `[::1]` or `[fd00::5]:3001`.
+  - Behind a reverse proxy, the dashboard may see the proxy's internal host name instead of the public one. List whatever Host reaches the dashboard, or configure the proxy to pass the original Host header.
+- Chat waits up to 120 seconds for an answer. Raise `API_PROXY_TIMEOUT_MS` (in milliseconds, maximum 300000) if a slow local model needs longer.
+- Advanced: to make the browser call a separate API directly, build the dashboard with `NEXT_PUBLIC_API_URL` set (for example `docker build --build-arg NEXT_PUBLIC_API_URL=https://api.example.com/api ./dashboard`). It is fixed at build time. This mode cannot work with `LOGAI_API_KEY` set, because the browser has no key.
 
 ### Option 1: Cloud LLM (Groq - Free Tier)
 
