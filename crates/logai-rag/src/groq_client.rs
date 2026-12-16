@@ -67,7 +67,7 @@ impl GroqClient {
             model: model.into(),
         }
     }
-    
+
     /// Create from env GROQ_API_KEY
     pub fn from_env(model: impl Into<String>) -> Result<Self, GroqError> {
         let api_key = std::env::var("GROQ_API_KEY").map_err(|_| GroqError::MissingApiKey)?;
@@ -112,7 +112,7 @@ impl GroqClient {
             .map(|c| c.message.content)
             .ok_or_else(|| GroqError::ApiError("No response".to_string()))
     }
-    
+
     /// Get model name
     pub fn model_name(&self) -> &str {
         &self.model

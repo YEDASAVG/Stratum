@@ -57,14 +57,18 @@ impl Answer {
 
     pub fn as_choice(&self) -> Option<(&str, f32)> {
         match self {
-            Answer::Choice { choice, confidence, .. } => Some((choice.as_str(), *confidence)),
+            Answer::Choice {
+                choice, confidence, ..
+            } => Some((choice.as_str(), *confidence)),
             _ => None,
         }
     }
 
     pub fn as_score(&self) -> Option<(f32, f32)> {
         match self {
-            Answer::Score { score, confidence, .. } => Some((*score, *confidence)),
+            Answer::Score {
+                score, confidence, ..
+            } => Some((*score, *confidence)),
             _ => None,
         }
     }

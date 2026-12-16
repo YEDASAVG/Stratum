@@ -3,7 +3,10 @@ mod middleware;
 mod models;
 mod state;
 
-use axum::{middleware as axum_mw, routing::{get, post}, Router};
+use axum::{
+    Router, middleware as axum_mw,
+    routing::{get, post},
+};
 use clickhouse::Client as ClickHouseClient;
 use fastembed::{EmbeddingModel, InitOptions, TextEmbedding};
 use logai_core::parser::{ApacheParser, NginxParser, ParserRegistry, ProxmoxParser, SyslogParser};
@@ -28,8 +31,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Read infrastructure URLs from environment
     let nats_url = std::env::var("NATS_URL").unwrap_or_else(|_| "localhost:4222".to_string());
-    let qdrant_url = std::env::var("QDRANT_URL").unwrap_or_else(|_| "http://localhost:6334".to_string());
-    let clickhouse_url = std::env::var("CLICKHOUSE_URL").unwrap_or_else(|_| "http://localhost:8123".to_string());
+    let qdrant_url =
+        std::env::var("QDRANT_URL").unwrap_or_else(|_| "http://localhost:6334".to_string());
+    let clickhouse_url =
+        std::env::var("CLICKHOUSE_URL").unwrap_or_else(|_| "http://localhost:8123".to_string());
 
     // connect to NATS
     info!("Connecting to NATS at {}...", nats_url);
@@ -110,21 +115,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/api/anomalies", get(get_anomalies))
         .route("/api/services", get(get_services))
         .layer(axum_mw::from_fn(require_api_key));
-    
+
     // Health endpoint without auth
     let cors = CorsLayer::new()
         .allow_origin(Any)
         .allow_methods(Any)
         .allow_headers(Any);
-    
+
     let app = Router::new()
         .route("/health", get(|| async { "ok" }))
         .merge(protected_routes)
         .layer(cors)
         .with_state(state);
-    
+
     // Log if API key is enabled
-    if std::env::var("LOGAI_API_KEY").ok().filter(|k| !k.is_empty()).is_some() {
+    if std::env::var("LOGAI_API_KEY")
+        .ok()
+        .filter(|k| !k.is_empty())
+        .is_some()
+    {
         info!("API key authentication ENABLED");
     } else {
         info!("API key authentication DISABLED (set LOGAI_API_KEY to enable)");

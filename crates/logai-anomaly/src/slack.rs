@@ -88,14 +88,17 @@ impl SlackClient {
             attachments: vec![SlackAttachment {
                 color,
                 title: alert.message.clone(),
-                text: format!("Detected at {}", alert.firing_at.format("%Y-%m-%d %H:%M:%S UTC")),
+                text: format!(
+                    "Detected at {}",
+                    alert.firing_at.format("%Y-%m-%d %H:%M:%S UTC")
+                ),
                 fields: vec![
-                    SlackField{
+                    SlackField {
                         title: "Service".to_string(),
                         value: alert.key.service.clone(),
                         short: true,
                     },
-                    SlackField{
+                    SlackField {
                         title: "Severity".to_string(),
                         value: format!("{:?}", alert.severity),
                         short: true,

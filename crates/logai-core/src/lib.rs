@@ -100,7 +100,7 @@ impl LogEntry {
     // this parses and enriches the raw input
     pub fn from_raw(raw: RawLogEntry) -> Self {
         let now = Utc::now();
-        
+
         let raw_json = serde_json::to_string(&raw).unwrap_or_else(|_| raw.message.clone());
         Self {
             id: Uuid::new_v4(),

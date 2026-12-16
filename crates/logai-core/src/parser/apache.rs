@@ -2,9 +2,9 @@
 
 use super::{LogParser, ParseError};
 use crate::{LogLevel, RawLogEntry};
+use chrono::{DateTime, NaiveDateTime, Utc};
 use regex::Regex;
 use std::collections::HashMap;
-use chrono::{DateTime, NaiveDateTime, Utc};
 pub struct ApacheParser {
     // apache error log pattern
     error_pattern: Regex,
@@ -32,12 +32,12 @@ impl LogParser for ApacheParser {
 
             let level = LogLevel::from_str(level_str);
             let timestamp = NaiveDateTime::parse_from_str(timestamp_str, "%a %b %d %H:%M:%S %Y")
-            .ok()
-            .map(|naive| DateTime::<Utc>::from_naive_utc_and_offset(naive, Utc));
+                .ok()
+                .map(|naive| DateTime::<Utc>::from_naive_utc_and_offset(naive, Utc));
 
             Ok(RawLogEntry {
                 message: message.to_string(),
-                timestamp: timestamp, 
+                timestamp: timestamp,
                 service: Some("apache".to_string()),
                 level,
                 trace_id: None,

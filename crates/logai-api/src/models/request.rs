@@ -1,5 +1,5 @@
-use serde::Deserialize;
 use super::response::ChatMessage;
+use serde::Deserialize;
 
 #[derive(Deserialize)]
 pub struct RawLogRequest {

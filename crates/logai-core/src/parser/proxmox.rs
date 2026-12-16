@@ -49,7 +49,7 @@ impl ProxmoxParser {
     fn parse_bsd_timestamp(ts: &str) -> Option<DateTime<Utc>> {
         let current_year = Utc::now().format("%Y").to_string();
         let ts_with_year = format!("{} {}", ts, current_year);
-        
+
         NaiveDateTime::parse_from_str(&ts_with_year, "%b %d %H:%M:%S %Y")
             .ok()
             .map(|naive| DateTime::<Utc>::from_naive_utc_and_offset(naive, Utc))
@@ -57,7 +57,10 @@ impl ProxmoxParser {
 
     fn detect_level(message: &str) -> LogLevel {
         let msg_lower = message.to_lowercase();
-        if msg_lower.contains("error") || msg_lower.contains("failed") || msg_lower.contains("fatal") {
+        if msg_lower.contains("error")
+            || msg_lower.contains("failed")
+            || msg_lower.contains("fatal")
+        {
             LogLevel::Error
         } else if msg_lower.contains("warn") || msg_lower.contains("warning") {
             LogLevel::Warn
@@ -172,7 +175,10 @@ mod tests {
         assert_eq!(result.service, Some("pveproxy".to_string()));
         assert!(result.message.contains("starting server"));
         assert_eq!(result.fields.get("pid"), Some(&serde_json::json!("12345")));
-        assert_eq!(result.fields.get("hostname"), Some(&serde_json::json!("pve")));
+        assert_eq!(
+            result.fields.get("hostname"),
+            Some(&serde_json::json!("pve"))
+        );
     }
 
     #[test]
@@ -214,7 +220,10 @@ mod tests {
         let line = "Feb 23 10:26:30 proxmox spiceproxy[9999]: client connected";
         let result = parser.parse(line).unwrap();
         assert_eq!(result.service, Some("spiceproxy".to_string()));
-        assert_eq!(result.fields.get("hostname"), Some(&serde_json::json!("proxmox")));
+        assert_eq!(
+            result.fields.get("hostname"),
+            Some(&serde_json::json!("proxmox"))
+        );
     }
 
     #[test]

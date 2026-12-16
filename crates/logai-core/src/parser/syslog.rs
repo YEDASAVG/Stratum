@@ -32,7 +32,7 @@ impl SyslogParser {
         // Format: Oct 11 22:14:15 (no year, assume current year)
         let current_year = Utc::now().format("%Y").to_string();
         let ts_with_year = format!("{} {}", ts, current_year);
-        
+
         NaiveDateTime::parse_from_str(&ts_with_year, "%b %d %H:%M:%S %Y")
             .ok()
             .map(|naive| DateTime::<Utc>::from_naive_utc_and_offset(naive, Utc))
@@ -42,14 +42,14 @@ impl SyslogParser {
         // Syslog severity is priority % 8
         let severity = priority % 8;
         match severity {
-            0 => LogLevel::Error,  // Emergency
-            1 => LogLevel::Error,  // Alert
-            2 => LogLevel::Error,  // Critical
-            3 => LogLevel::Error,  // Error
-            4 => LogLevel::Warn,   // Warning
-            5 => LogLevel::Info,   // Notice
-            6 => LogLevel::Info,   // Informational
-            7 => LogLevel::Debug,  // Debug
+            0 => LogLevel::Error, // Emergency
+            1 => LogLevel::Error, // Alert
+            2 => LogLevel::Error, // Critical
+            3 => LogLevel::Error, // Error
+            4 => LogLevel::Warn,  // Warning
+            5 => LogLevel::Info,  // Notice
+            6 => LogLevel::Info,  // Informational
+            7 => LogLevel::Debug, // Debug
             _ => LogLevel::Info,
         }
     }
@@ -63,8 +63,7 @@ impl LogParser for SyslogParser {
     fn parse(&self, raw: &str) -> Result<RawLogEntry, ParseError> {
         // Try full pattern with hostname
         if let Some(caps) = self.pattern.captures(raw) {
-            let priority: Option<u8> = caps.get(1)
-                .and_then(|m| m.as_str().parse().ok());
+            let priority: Option<u8> = caps.get(1).and_then(|m| m.as_str().parse().ok());
             let timestamp_str = caps.get(2).map(|m| m.as_str()).unwrap_or("");
             let hostname = caps.get(3).map(|m| m.as_str()).unwrap_or("");
             let process = caps.get(4).map(|m| m.as_str()).unwrap_or("");
@@ -98,8 +97,7 @@ impl LogParser for SyslogParser {
 
         // Try simple pattern without hostname
         if let Some(caps) = self.simple_pattern.captures(raw) {
-            let priority: Option<u8> = caps.get(1)
-                .and_then(|m| m.as_str().parse().ok());
+            let priority: Option<u8> = caps.get(1).and_then(|m| m.as_str().parse().ok());
             let timestamp_str = caps.get(2).map(|m| m.as_str()).unwrap_or("");
             let process = caps.get(3).map(|m| m.as_str()).unwrap_or("");
             let pid = caps.get(4).map(|m| m.as_str());

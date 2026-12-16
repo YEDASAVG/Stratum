@@ -45,11 +45,10 @@ impl OllamaClient {
     /// - OLLAMA_URL: Base URL (default: http://localhost:11434)
     /// - OLLAMA_MODEL: Model name (default: llama3.2:3b)
     pub fn from_env() -> Result<Self, LlmError> {
-        let base_url = std::env::var("OLLAMA_URL")
-            .unwrap_or_else(|_| "http://localhost:11434".to_string());
-        let model = std::env::var("OLLAMA_MODEL")
-            .unwrap_or_else(|_| "llama3.2:3b".to_string());
-        
+        let base_url =
+            std::env::var("OLLAMA_URL").unwrap_or_else(|_| "http://localhost:11434".to_string());
+        let model = std::env::var("OLLAMA_MODEL").unwrap_or_else(|_| "llama3.2:3b".to_string());
+
         Ok(Self::new(base_url, model))
     }
 }
@@ -58,10 +57,13 @@ impl OllamaClient {
 impl LlmClient for OllamaClient {
     async fn generate(&self, prompt: &str) -> Result<String, LlmError> {
         let url = format!("{}/api/generate", self.base_url);
-        
+
         let request = GenerateRequest {
             model: &self.model,
-            prompt: &format!("You are a log analysis expert. Be concise and actionable.\n\n{}", prompt),
+            prompt: &format!(
+                "You are a log analysis expert. Be concise and actionable.\n\n{}",
+                prompt
+            ),
             stream: false,
             options: GenerateOptions {
                 temperature: 0.3,
@@ -86,7 +88,7 @@ impl LlmClient for OllamaClient {
             .json()
             .await
             .map_err(|e| LlmError::ApiError(format!("Failed to parse response: {}", e)))?;
-        
+
         Ok(result.response)
     }
 

@@ -7,7 +7,7 @@ use regex::Regex;
 use std::collections::HashMap;
 
 pub struct NginxParser {
-    error_pattern: Regex,  // Nginx error log: 2024/02/08 10:30:00 [error] 12345#0: ...
+    error_pattern: Regex, // Nginx error log: 2024/02/08 10:30:00 [error] 12345#0: ...
     access_pattern: Regex, // Nginx access log (combined): IP - - [timestamp] "method path" status size
 }
 
@@ -16,12 +16,14 @@ impl NginxParser {
         Self {
             // Error log pattern
             error_pattern: Regex::new(
-                r"^(\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2}) \[(\w+)\] (\d+)#\d+: (.+)$"
-            ).unwrap(),
+                r"^(\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2}) \[(\w+)\] (\d+)#\d+: (.+)$",
+            )
+            .unwrap(),
             // Access log pattern (combined format)
             access_pattern: Regex::new(
-                r#"^(\S+) \S+ \S+ \[([^\]]+)\] "(\S+) ([^"]*)" (\d+) (\d+)"#
-            ).unwrap(),
+                r#"^(\S+) \S+ \S+ \[([^\]]+)\] "(\S+) ([^"]*)" (\d+) (\d+)"#,
+            )
+            .unwrap(),
         }
     }
 
@@ -36,7 +38,7 @@ impl NginxParser {
         // Simplified: parse without timezone
         NaiveDateTime::parse_from_str(
             ts.split_whitespace().next().unwrap_or(ts),
-            "%d/%b/%Y:%H:%M:%S"
+            "%d/%b/%Y:%H:%M:%S",
         )
         .ok()
         .map(|naive| DateTime::<Utc>::from_naive_utc_and_offset(naive, Utc))
@@ -85,7 +87,8 @@ impl LogParser for NginxParser {
             let timestamp_str = caps.get(2).map(|m| m.as_str()).unwrap_or("");
             let method = caps.get(3).map(|m| m.as_str()).unwrap_or("");
             let path = caps.get(4).map(|m| m.as_str()).unwrap_or("");
-            let status: u16 = caps.get(5)
+            let status: u16 = caps
+                .get(5)
                 .and_then(|m| m.as_str().parse().ok())
                 .unwrap_or(200);
             let size = caps.get(6).map(|m| m.as_str()).unwrap_or("0");

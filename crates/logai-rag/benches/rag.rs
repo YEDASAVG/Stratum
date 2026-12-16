@@ -24,55 +24,50 @@ const QUERIES: &[&str] = &[
 fn bench_query_analysis(c: &mut Criterion) {
     // Import at runtime to avoid compilation issues
     use std::process::Command;
-    
+
     // Since logai-rag has complex dependencies, we'll benchmark query patterns
     // For actual QueryAnalyzer benchmarks, run via the API
-    
+
     let mut group = c.benchmark_group("query_analysis");
-    
+
     // Benchmark regex patterns (simulating query analysis)
     let time_patterns = [
         regex::Regex::new(r"last\s+(\d+)\s*h(?:our)?s?").unwrap(),
         regex::Regex::new(r"last\s+(\d+)\s*m(?:in(?:ute)?)?s?").unwrap(),
         regex::Regex::new(r"last\s+(\d+)\s*d(?:ay)?s?").unwrap(),
     ];
-    
+
     let service_pattern = regex::Regex::new(
-        r"\b(nginx|apache|mysql|postgres|redis|kafka|api|auth|gateway|payment|order)\b"
-    ).unwrap();
-    
+        r"\b(nginx|apache|mysql|postgres|redis|kafka|api|auth|gateway|payment|order)\b",
+    )
+    .unwrap();
+
     for (i, query) in QUERIES.iter().enumerate() {
-        group.bench_with_input(
-            BenchmarkId::new("time_extraction", i),
-            query,
-            |b, query| {
-                b.iter(|| {
-                    for pattern in &time_patterns {
-                        pattern.captures(black_box(*query));
-                    }
-                })
-            },
-        );
-        
+        group.bench_with_input(BenchmarkId::new("time_extraction", i), query, |b, query| {
+            b.iter(|| {
+                for pattern in &time_patterns {
+                    pattern.captures(black_box(*query));
+                }
+            })
+        });
+
         group.bench_with_input(
             BenchmarkId::new("service_extraction", i),
             query,
-            |b, query| {
-                b.iter(|| service_pattern.find(black_box(*query)))
-            },
+            |b, query| b.iter(|| service_pattern.find(black_box(*query))),
         );
     }
-    
+
     group.finish();
 }
 
 fn bench_reranking_simulation(c: &mut Criterion) {
     // Simulate reranking logic without logai-rag dependency
-    
+
     fn compute_keyword_score(query_words: &[&str], log: &str) -> f32 {
         let log_lower = log.to_lowercase();
         let mut weighted_matches = 0.0;
-        
+
         for word in query_words {
             if log_lower.contains(word) {
                 let weight = match *word {
@@ -84,18 +79,18 @@ fn bench_reranking_simulation(c: &mut Criterion) {
                 weighted_matches += weight;
             }
         }
-        
+
         if query_words.is_empty() {
             0.0
         } else {
             (weighted_matches / (query_words.len() as f32 * 2.5)).min(1.0)
         }
     }
-    
+
     fn rerank(query: &str, logs: &[(String, f32)]) -> Vec<(String, f32, f32)> {
         let query_lower = query.to_lowercase();
         let query_words: Vec<&str> = query_lower.split_whitespace().collect();
-        
+
         let mut ranked: Vec<(String, f32, f32)> = logs
             .iter()
             .map(|(msg, semantic_score)| {
@@ -104,11 +99,11 @@ fn bench_reranking_simulation(c: &mut Criterion) {
                 (msg.clone(), keyword_score, final_score)
             })
             .collect();
-        
+
         ranked.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap());
         ranked
     }
-    
+
     // Generate sample logs
     let sample_logs: Vec<(String, f32)> = (0..100)
         .map(|i| {
@@ -128,23 +123,19 @@ fn bench_reranking_simulation(c: &mut Criterion) {
             )
         })
         .collect();
-    
+
     let sizes = [10, 50, 100, 500, 1000];
     let mut group = c.benchmark_group("reranking");
-    
+
     for size in sizes {
         let logs: Vec<(String, f32)> = sample_logs.iter().cycle().take(size).cloned().collect();
-        
+
         group.throughput(Throughput::Elements(size as u64));
-        group.bench_with_input(
-            BenchmarkId::new("rerank_logs", size),
-            &logs,
-            |b, logs| {
-                b.iter(|| rerank(black_box("payment error timeout"), black_box(logs)))
-            },
-        );
+        group.bench_with_input(BenchmarkId::new("rerank_logs", size), &logs, |b, logs| {
+            b.iter(|| rerank(black_box("payment error timeout"), black_box(logs)))
+        });
     }
-    
+
     group.finish();
 }
 
@@ -158,18 +149,18 @@ fn bench_intent_detection(c: &mut Criterion) {
         {
             return "Causal";
         }
-        
+
         if query.contains("trace") || query.contains("request id") {
             return "Trace";
         }
-        
+
         if query.starts_with("summarize") || query.contains("overview") {
             return "Summary";
         }
-        
+
         "Search"
     }
-    
+
     c.bench_function("intent_detection", |b| {
         b.iter(|| {
             for query in QUERIES {
@@ -190,7 +181,7 @@ fn bench_query_cleaning(c: &mut Criterion) {
     .iter()
     .map(|p| regex::Regex::new(p).unwrap())
     .collect();
-    
+
     let time_patterns: Vec<regex::Regex> = [
         r"last\s+\d+\s*(?:hours?|minutes?|days?|h|m|d)\s*",
         r"\byesterday\b",
@@ -199,7 +190,7 @@ fn bench_query_cleaning(c: &mut Criterion) {
     .iter()
     .map(|p| regex::Regex::new(p).unwrap())
     .collect();
-    
+
     c.bench_function("query_cleaning", |b| {
         b.iter(|| {
             for query in QUERIES {

@@ -6,7 +6,7 @@
 pub struct Reranker;
 
 #[derive(Debug, Clone)]
-pub struct RankedLog{
+pub struct RankedLog {
     pub message: String,
     pub semantic_score: f32,
     pub keyword_score: f32,
@@ -24,32 +24,30 @@ impl Reranker {
         query: &str,
         logs: Vec<(String, f32)>, // message, semantic-score
         top_k: usize,
-    ) -> Vec<RankedLog>{
+    ) -> Vec<RankedLog> {
         let query_lower = query.to_lowercase();
-        let query_words: Vec<&str> = query_lower
-            .split_whitespace()
-            .collect();
+        let query_words: Vec<&str> = query_lower.split_whitespace().collect();
         let mut ranked: Vec<RankedLog> = logs
-        .into_iter()
-        .map(|(message, semantic_score)| {
-            let keyword_score = self.compute_keyword_score(&query_words, &message);
+            .into_iter()
+            .map(|(message, semantic_score)| {
+                let keyword_score = self.compute_keyword_score(&query_words, &message);
 
-            // weightd combination 70% semantic + 30% keyword
-            let final_score = (semantic_score * 0.7) + (keyword_score * 0.3);
+                // weightd combination 70% semantic + 30% keyword
+                let final_score = (semantic_score * 0.7) + (keyword_score * 0.3);
 
-            RankedLog{
-                message,
-                semantic_score,
-                keyword_score,
-                final_score,
-            }
-        })
-        .collect();
-    // sort by final score descending
-    ranked.sort_by(|a, b| b.final_score.partial_cmp(&a.final_score).unwrap());
+                RankedLog {
+                    message,
+                    semantic_score,
+                    keyword_score,
+                    final_score,
+                }
+            })
+            .collect();
+        // sort by final score descending
+        ranked.sort_by(|a, b| b.final_score.partial_cmp(&a.final_score).unwrap());
 
-    // return top_k
-    ranked.into_iter().take(top_k).collect()
+        // return top_k
+        ranked.into_iter().take(top_k).collect()
     }
 
     fn compute_keyword_score(&self, query_words: &[&str], log: &str) -> f32 {
@@ -69,7 +67,7 @@ impl Reranker {
                 weighted_matches += weight;
             }
         }
-        if query_words.is_empty(){
+        if query_words.is_empty() {
             0.0
         } else {
             // normalize to 0-1 range
@@ -84,7 +82,6 @@ impl Default for Reranker {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -92,7 +89,7 @@ mod tests {
     #[test]
     fn test_reranking() {
         let reranker = Reranker::new();
-        
+
         let logs = vec![
             ("GET /health 200 OK".to_string(), 0.8),
             ("ERROR: Payment failed timeout".to_string(), 0.6),
@@ -100,7 +97,7 @@ mod tests {
         ];
 
         let result = reranker.rerank("payment error", logs, 2);
-        
+
         // "Payment failed" should be first despite lower semantic score
         assert!(result[0].message.contains("Payment"));
         assert_eq!(result.len(), 2);

@@ -11,25 +11,27 @@ pub use proxmox::ProxmoxParser;
 pub use syslog::SyslogParser;
 
 use crate::RawLogEntry;
-use std::{collections::HashMap};
+use std::collections::HashMap;
 
 //parse error type
 #[derive(Debug)]
-pub struct ParseError{
+pub struct ParseError {
     pub message: String,
 }
 
 impl ParseError {
     pub fn new(msg: &str) -> Self {
-        Self { message: msg.to_string() }
+        Self {
+            message: msg.to_string(),
+        }
     }
 }
 
 // Parser trait - every parser implement this
 
 pub trait LogParser: Send + Sync {
-    fn name(&self) -> &'static str; 
-    fn parse(&self, raw: &str) -> Result<RawLogEntry, ParseError>; 
+    fn name(&self) -> &'static str;
+    fn parse(&self, raw: &str) -> Result<RawLogEntry, ParseError>;
 }
 
 // Registry to hold all parsers
@@ -40,13 +42,14 @@ pub struct ParserRegistry {
 
 impl ParserRegistry {
     pub fn new() -> Self {
-        Self { parsers: HashMap::new(), }
+        Self {
+            parsers: HashMap::new(),
+        }
     }
 
     // register a parser
     pub fn register(&mut self, parser: Box<dyn LogParser>) {
         self.parsers.insert(parser.name().to_string(), parser);
-    
     }
 
     // Get parser by name

@@ -20,10 +20,10 @@ pub enum LlmError {
 pub trait LlmClient: Send + Sync {
     /// Generate text from a prompt
     async fn generate(&self, prompt: &str) -> Result<String, LlmError>;
-    
+
     /// Get the model name
     fn model(&self) -> &str;
-    
+
     /// Get the provider name (e.g., "groq", "ollama")
     fn provider(&self) -> &str;
 }
@@ -42,7 +42,7 @@ impl LlmProvider {
             _ => LlmProvider::Groq, // Default to Groq
         }
     }
-    
+
     pub fn as_str(&self) -> &'static str {
         match self {
             LlmProvider::Groq => "groq",

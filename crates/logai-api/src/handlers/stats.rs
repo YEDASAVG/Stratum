@@ -1,7 +1,7 @@
 use axum::{
+    Json,
     extract::{Query, State},
     http::StatusCode,
-    Json,
 };
 use std::sync::Arc;
 use tracing::info;
@@ -14,32 +14,39 @@ pub async fn get_stats(
 ) -> Result<Json<StatsResponse>, (StatusCode, String)> {
     info!("Stats request");
 
-    let total_logs: u64 = state.clickhouse
+    let total_logs: u64 = state
+        .clickhouse
         .query("SELECT count(*) FROM logs")
         .fetch_one()
         .await
         .unwrap_or(0);
 
-    let logs_24h: u64 = state.clickhouse
+    let logs_24h: u64 = state
+        .clickhouse
         .query("SELECT count(*) FROM logs WHERE timestamp > now() - INTERVAL 1 DAY")
         .fetch_one()
         .await
         .unwrap_or(0);
 
-    let error_count: u64 = state.clickhouse
+    let error_count: u64 = state
+        .clickhouse
         .query("SELECT count(*) FROM logs WHERE level = 'Error'")
         .fetch_one()
         .await
         .unwrap_or(0);
 
-    let services_count: u64 = state.clickhouse
+    let services_count: u64 = state
+        .clickhouse
         .query("SELECT count(DISTINCT service) FROM logs")
         .fetch_one()
         .await
         .unwrap_or(0);
 
     let embeddings_count = match state.qdrant.collection_info(COLLECTION_NAME).await {
-        Ok(info) => info.result.map(|r| r.points_count.unwrap_or(0)).unwrap_or(0),
+        Ok(info) => info
+            .result
+            .map(|r| r.points_count.unwrap_or(0))
+            .unwrap_or(0),
         Err(_) => 0,
     };
 
@@ -60,7 +67,8 @@ pub async fn get_services(
 ) -> Result<Json<Vec<String>>, (StatusCode, String)> {
     info!("Services request");
 
-    let services: Vec<String> = state.clickhouse
+    let services: Vec<String> = state
+        .clickhouse
         .query("SELECT DISTINCT service FROM logs ORDER BY service")
         .fetch_all()
         .await
@@ -94,7 +102,8 @@ pub async fn get_recent_logs(
         limit
     );
 
-    let logs: Vec<RecentLogRow> = state.clickhouse
+    let logs: Vec<RecentLogRow> = state
+        .clickhouse
         .query(&query)
         .fetch_all()
         .await

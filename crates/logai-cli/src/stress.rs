@@ -297,11 +297,11 @@ async fn main() {
         "║ Workers:        {:>10}                                ║",
         args.workers
     );
-    println!("║ Format:         {:>10}                                ║", args.format);
     println!(
-        "║ Endpoint:       {:>42} ║",
-        args.endpoint
+        "║ Format:         {:>10}                                ║",
+        args.format
     );
+    println!("║ Endpoint:       {:>42} ║", args.endpoint);
     println!("╚═══════════════════════════════════════════════════════════╝");
     println!();
 
