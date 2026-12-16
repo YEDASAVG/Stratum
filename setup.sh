@@ -1,5 +1,5 @@
 #!/bin/bash
-# LogAI One-Command Setup
+# Stratum One-Command Setup
 # Usage: ./setup.sh
 
 set -e
@@ -12,10 +12,77 @@ CYAN='\033[0;36m'
 BOLD='\033[1m'
 NC='\033[0m'
 
+# Clean up temporary .env staging file on failure, EOF, or Ctrl+C
+TMP_ENV=""
+cleanup() {
+    if [ -n "${TMP_ENV:-}" ] && [ -f "$TMP_ENV" ]; then
+        rm -f "$TMP_ENV"
+    fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+normalize_str() {
+    printf '%s' "$1" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' | tr '[:upper:]' '[:lower:]'
+}
+
+# Map host.docker.internal to localhost for host-side reachability checks, keeping custom ports
+ollama_host_check_url() {
+    local url
+    url=$(printf '%s' "${1:-}" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+    url="${url:-http://localhost:11434}"
+    url="${url%/}"
+    printf '%s' "$url" | sed -E 's#^(https?://)?[Hh][Oo][Ss][Tt]\.[Dd][Oo][Cc][Kk][Ee][Rr]\.[Ii][Nn][Tt][Ee][Rr][Nn][Aa][Ll]([:/]|$)#\1localhost\2#'
+}
+
+abort_eof() {
+    echo ""
+    echo -e "${RED}✗ Setup aborted: no input received (EOF).${NC}"
+    echo -e "  For non-interactive runs, export LLM_PROVIDER=ollama or GROQ_API_KEY=gsk_... before running ./setup.sh"
+    exit 1
+}
+
+# Read a variable from a .env file without sourcing it
+read_env_var() {
+    local key="$1"
+    local file="$2"
+    local line
+    line=$(grep -E "^[[:space:]]*${key}=" "$file" 2>/dev/null | tail -n 1 || true)
+    if [ -z "$line" ]; then
+        return 0
+    fi
+    local val="${line#*=}"
+    val=$(printf '%s' "$val" | sed -e 's/[[:space:]]#.*$//' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+    case "$val" in
+        \"*\") val="${val#\"}"; val="${val%\"}" ;;
+        \'*\') val="${val#\'}"; val="${val%\'}" ;;
+    esac
+    printf '%s' "$val"
+}
+
+# Set or replace KEY=VALUE in a .env file (macOS and Linux compatible)
+set_env_var() {
+    local key="$1"
+    local val="$2"
+    local file="$3"
+    local escaped_val
+    escaped_val=$(printf '%s' "$val" | sed -e 's/[\\&|]/\\&/g')
+    if grep -q "^${key}=" "$file" 2>/dev/null; then
+        if [[ "$OSTYPE" == "darwin"* ]]; then
+            sed -i '' "s|^${key}=.*|${key}=${escaped_val}|" "$file"
+        else
+            sed -i "s|^${key}=.*|${key}=${escaped_val}|" "$file"
+        fi
+    else
+        printf '\n%s=%s\n' "$key" "$val" >> "$file"
+    fi
+}
+
 echo ""
 echo -e "${CYAN}${BOLD}╔═══════════════════════════════════════════════════════════╗${NC}"
-echo -e "${CYAN}${BOLD}║       LogAI - AI-Powered Log Intelligence                 ║${NC}"
-echo -e "${CYAN}${BOLD}║           One-Command Docker Setup                         ║${NC}"
+echo -e "${CYAN}${BOLD}║      Stratum - AI-Powered Log Intelligence                ║${NC}"
+echo -e "${CYAN}${BOLD}║          One-Command Docker Setup                         ║${NC}"
 echo -e "${CYAN}${BOLD}╚═══════════════════════════════════════════════════════════╝${NC}"
 echo ""
 
@@ -34,39 +101,120 @@ if ! docker compose version &> /dev/null; then
 fi
 echo -e "${GREEN}✓${NC} Docker Compose found"
 
-# Check/Create .env file
+# Check/Create .env file (stage in a temp file and move into place only after validation)
 if [ ! -f .env ]; then
     echo ""
     echo -e "${YELLOW}Creating .env file from template...${NC}"
-    cp .env.example .env
-    
-    echo ""
-    echo -e "${YELLOW}${BOLD}⚠️  GROQ API KEY REQUIRED${NC}"
-    echo -e "   Get a free API key at: ${CYAN}https://console.groq.com${NC}"
-    echo ""
-    read -p "   Enter your Groq API key (gsk_...): " GROQ_KEY
-    
-    if [[ "$GROQ_KEY" == gsk_* ]]; then
-        # Replace the placeholder in .env
-        if [[ "$OSTYPE" == "darwin"* ]]; then
-            sed -i '' "s/GROQ_API_KEY=.*/GROQ_API_KEY=$GROQ_KEY/" .env
-        else
-            sed -i "s/GROQ_API_KEY=.*/GROQ_API_KEY=$GROQ_KEY/" .env
-        fi
-        echo -e "${GREEN}✓${NC} API key saved to .env"
+    TMP_ENV=$(mktemp .env.tmp.XXXXXX)
+    cp .env.example "$TMP_ENV"
+
+    # Determine LLM provider (use exported env vars for non-interactive runs)
+    ENV_PROVIDER=$(normalize_str "${LLM_PROVIDER:-}")
+    if [ -n "$ENV_PROVIDER" ]; then
+        SELECTED_PROVIDER="$ENV_PROVIDER"
+    elif [ -n "${GROQ_API_KEY:-}" ]; then
+        SELECTED_PROVIDER="groq"
     else
-        echo -e "${RED}✗ Invalid API key format. Please edit .env manually.${NC}"
-        exit 1
+        echo ""
+        echo -e "${YELLOW}${BOLD}Choose your LLM provider:${NC}"
+        echo -e "   1) ${CYAN}Groq${NC}   (cloud, free API key at https://console.groq.com)"
+        echo -e "   2) ${CYAN}Ollama${NC} (local, no API key required)"
+        echo ""
+        if ! read -r -p "   Select provider [1/2] (default: 1): " PROVIDER_CHOICE; then
+            abort_eof
+        fi
+        PROVIDER_CHOICE_LOWER=$(normalize_str "$PROVIDER_CHOICE")
+        case "$PROVIDER_CHOICE_LOWER" in
+            ""|"1"|"groq")
+                SELECTED_PROVIDER="groq"
+                ;;
+            "2"|"ollama")
+                SELECTED_PROVIDER="ollama"
+                ;;
+            *)
+                echo -e "${RED}✗ Invalid choice. Please enter 1 (groq) or 2 (ollama).${NC}"
+                exit 1
+                ;;
+        esac
+    fi
+
+    case "$SELECTED_PROVIDER" in
+        groq|ollama)
+            set_env_var "LLM_PROVIDER" "$SELECTED_PROVIDER" "$TMP_ENV"
+            ;;
+        *)
+            echo -e "${RED}✗ Unsupported LLM_PROVIDER '${SELECTED_PROVIDER}'. Expected 'groq' or 'ollama'.${NC}"
+            exit 1
+            ;;
+    esac
+
+    if [ "$SELECTED_PROVIDER" = "ollama" ]; then
+        mv "$TMP_ENV" .env
+        TMP_ENV=""
+        echo -e "${GREEN}✓${NC} Configured Ollama as LLM provider in .env"
+    else
+        if [ -n "${GROQ_API_KEY:-}" ]; then
+            GROQ_KEY="$GROQ_API_KEY"
+        else
+            echo ""
+            echo -e "${YELLOW}${BOLD}⚠️  GROQ API KEY REQUIRED${NC}"
+            echo -e "   Get a free API key at: ${CYAN}https://console.groq.com${NC}"
+            echo ""
+            if ! read -r -p "   Enter your Groq API key (gsk_...): " GROQ_KEY; then
+                abort_eof
+            fi
+        fi
+
+        if [[ "$GROQ_KEY" == gsk_* && "$GROQ_KEY" != "gsk_your_api_key_here" ]]; then
+            set_env_var "GROQ_API_KEY" "$GROQ_KEY" "$TMP_ENV"
+            mv "$TMP_ENV" .env
+            TMP_ENV=""
+            echo -e "${GREEN}✓${NC} API key saved to .env"
+        else
+            echo -e "${RED}✗ Invalid API key format (expected gsk_...). No .env file was created.${NC}"
+            echo -e "  Run ./setup.sh again or copy .env.example to .env and edit it manually."
+            exit 1
+        fi
     fi
 fi
 
-# Verify GROQ_API_KEY is set
-if ! grep -q "GROQ_API_KEY=gsk_" .env 2>/dev/null; then
-    echo -e "${RED}✗ GROQ_API_KEY not configured in .env${NC}"
-    echo -e "   Please edit .env and add your Groq API key"
-    exit 1
+# Resolve active provider (exported LLM_PROVIDER overrides .env, default groq)
+ACTIVE_PROVIDER=$(normalize_str "${LLM_PROVIDER:-}")
+if [ -z "$ACTIVE_PROVIDER" ]; then
+    ACTIVE_PROVIDER=$(normalize_str "$(read_env_var "LLM_PROVIDER" .env)")
 fi
-echo -e "${GREEN}✓${NC} Groq API key configured"
+ACTIVE_PROVIDER="${ACTIVE_PROVIDER:-groq}"
+
+case "$ACTIVE_PROVIDER" in
+    ollama)
+        echo -e "${GREEN}✓${NC} LLM provider configured: ollama (no API key required)"
+        OLLAMA_CONFIG_URL="${OLLAMA_URL:-$(read_env_var "OLLAMA_URL" .env)}"
+        OLLAMA_CHECK_URL=$(ollama_host_check_url "${OLLAMA_CONFIG_URL:-http://localhost:11434}")
+        if curl -sf --max-time 3 "${OLLAMA_CHECK_URL}/api/tags" > /dev/null 2>&1; then
+            echo -e "${GREEN}✓${NC} Ollama reachable at ${OLLAMA_CHECK_URL}"
+        else
+            echo -e "${YELLOW}! Warning: Ollama is not reachable at ${OLLAMA_CHECK_URL}${NC}"
+            echo -e "  Make sure Ollama is running (ollama serve) and a model is pulled (e.g. ollama pull llama3.2:3b)"
+        fi
+        echo -e "  Note (Linux): Ollama must listen on 0.0.0.0 (OLLAMA_HOST=0.0.0.0) for Docker containers to reach it."
+        ;;
+    groq)
+        ACTIVE_GROQ_KEY="${GROQ_API_KEY:-$(read_env_var "GROQ_API_KEY" .env)}"
+        if [[ "$ACTIVE_GROQ_KEY" != gsk_* || "$ACTIVE_GROQ_KEY" == "gsk_your_api_key_here" ]]; then
+            echo -e "${RED}✗ GROQ_API_KEY not configured in .env${NC}"
+            echo -e "   Please edit .env and add your Groq API key (or set LLM_PROVIDER=ollama)"
+            exit 1
+        fi
+        echo -e "${GREEN}✓${NC} Groq API key configured"
+        ;;
+    *)
+        echo -e "${RED}✗ Unsupported LLM_PROVIDER '${ACTIVE_PROVIDER}'. Expected 'groq' or 'ollama'.${NC}"
+        exit 1
+        ;;
+esac
+
+# Export normalized lowercase provider so docker compose inherits it (shell env overrides .env)
+export LLM_PROVIDER="$ACTIVE_PROVIDER"
 
 echo ""
 echo -e "${YELLOW}Building and starting services (this may take 5-10 minutes on first run)...${NC}"
@@ -103,7 +251,7 @@ fi
 
 echo ""
 echo -e "${GREEN}${BOLD}╔═══════════════════════════════════════════════════════════╗${NC}"
-echo -e "${GREEN}${BOLD}║                 🚀 LogAI is Ready!                         ║${NC}"
+echo -e "${GREEN}${BOLD}║                 🚀 Stratum is Ready!                      ║${NC}"
 echo -e "${GREEN}${BOLD}╚═══════════════════════════════════════════════════════════╝${NC}"
 echo ""
 echo -e "  ${CYAN}Dashboard:${NC}  http://localhost:3001"
