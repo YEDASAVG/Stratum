@@ -230,9 +230,11 @@ docker compose -f docker-compose.dev.yml up -d
 # Run Rust backend locally
 ./dev.sh
 
-# Run frontend locally
+# Run frontend locally (http://localhost:3001)
 cd dashboard && pnpm dev
 ```
+
+The dashboard forwards `/api` calls to the API at `http://localhost:3000` by default. To change that, or to pass `LOGAI_API_KEY`, copy `dashboard/.env.example` to `dashboard/.env.local` and edit it.
 
 ### CLI Commands
 
@@ -433,14 +435,14 @@ Create a `.env` file (or run `./setup.sh` which does this for you).
 
 ### Remote Deployment (Server/VPS)
 
-If you're deploying Stratum on a remote server (not localhost), set your server's IP:
+No host setting is needed. Open `http://your-server:3001` from any machine and the dashboard works.
 
-```bash
-# In your .env file
-STRATUM_HOST=192.168.1.100  # or your-domain.com
-```
-
-This ensures the dashboard can connect to the API from your browser.
+- The browser only talks to the dashboard on port **3001**. The dashboard server forwards API calls to the API over the Docker network.
+- Port **3000** (the API) only needs to be reachable for the `logai` CLI and for apps sending logs. You can firewall it if nothing outside the server uses it.
+- The dashboard only forwards what it needs: reading logs, search, stats, anomalies, services and chat. Sending logs (`POST /api/logs`, `/api/logs/raw`) is not possible through port 3001.
+- If you set `LOGAI_API_KEY`, the dashboard adds it to those calls for you. The key never reaches the browser, but anyone who can open the dashboard can read your logs and use chat, so keep port 3001 private or put it behind your own login.
+- Chat waits up to 120 seconds for an answer. Raise `API_PROXY_TIMEOUT_MS` (in milliseconds) if a slow local model needs longer.
+- Advanced: to make the browser call a separate API directly, build the dashboard with `NEXT_PUBLIC_API_URL` set (for example `docker build --build-arg NEXT_PUBLIC_API_URL=https://api.example.com/api ./dashboard`). It is fixed at build time.
 
 ### Option 1: Cloud LLM (Groq - Free Tier)
 

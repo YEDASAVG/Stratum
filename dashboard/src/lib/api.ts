@@ -1,4 +1,13 @@
-const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:3000/api"
+// By default the browser calls the dashboard's own `/api` routes, and the
+// dashboard server forwards them to the Stratum API (see
+// src/app/api/[...path]/route.ts). That way nothing host-specific is baked
+// into the browser bundle.
+//
+// NEXT_PUBLIC_API_URL is an optional override for setups that deliberately
+// point the browser straight at a separate API (for example
+// https://stratum-api.example.com/api). Next.js inlines it at build time, so
+// it must be set when running `pnpm build`, not when starting the server.
+const API_BASE = (process.env.NEXT_PUBLIC_API_URL || "/api").replace(/\/+$/, "")
 
 export interface Log {
   id: string

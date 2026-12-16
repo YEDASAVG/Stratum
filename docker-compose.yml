@@ -62,6 +62,8 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+    # Published for the CLI and for apps sending logs. The dashboard does not
+    # need it: it reaches the API over the Compose network.
     ports:
       - "3000:3000"
     extra_hosts:
@@ -156,7 +158,13 @@ services:
     ports:
       - "3001:3001"
     environment:
-      - NEXT_PUBLIC_API_URL=http://${STRATUM_HOST:-localhost}:3000/api
+      # The browser only talks to the dashboard. The dashboard server forwards
+      # /api requests to the API over the Compose network, so this works from
+      # any machine that can reach port 3001.
+      - API_INTERNAL_URL=http://api:3000
+      # Sent to the API as X-API-Key when set. Stays on the server.
+      - LOGAI_API_KEY=${LOGAI_API_KEY:-}
+      - API_PROXY_TIMEOUT_MS=${API_PROXY_TIMEOUT_MS:-120000}
     depends_on:
       api:
         condition: service_healthy

@@ -3,6 +3,18 @@
 All notable changes to Stratum are listed here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+- The dashboard now works when opened from another machine. The browser calls the dashboard's own `/api` routes and the dashboard server forwards them to the API, so no host or IP is baked into the build and `STRATUM_HOST` is no longer needed ([#12](https://github.com/YEDASAVG/Stratum/issues/12)).
+- The dashboard sends `LOGAI_API_KEY` to the API when it is set, so turning on the API key no longer breaks the dashboard. The key stays on the server ([#12](https://github.com/YEDASAVG/Stratum/issues/12)).
+
+### Security
+- The dashboard only forwards the API calls it uses (reading logs, search, stats, anomalies, services and chat). Log ingestion and every other route return 404 or 405 through port 3001, and chat requests over 64 KB are refused ([#12](https://github.com/YEDASAVG/Stratum/issues/12)).
+
+### Changed
+- The dashboard Docker image pins pnpm 10.8.1 instead of the latest release, for reproducible builds.
+
 ## [0.1.0] - 2026-12-16
 
 First tagged release. It covers everything built since February 2026, plus a maintenance pass.
@@ -31,4 +43,5 @@ First tagged release. It covers everything built since February 2026, plus a mai
 - The test suite passes on a fresh clone ([#5](https://github.com/YEDASAVG/Stratum/pull/5)).
 - The `logai` database is created on first run, and the default Groq model is no longer a retired one ([#3](https://github.com/YEDASAVG/Stratum/pull/3)).
 
+[Unreleased]: https://github.com/YEDASAVG/Stratum/compare/v0.1.0...HEAD
 [0.1.0]: https://github.com/YEDASAVG/Stratum/releases/tag/v0.1.0
