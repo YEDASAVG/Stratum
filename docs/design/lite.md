@@ -122,7 +122,9 @@ data dir: /data/stratum.db, /data/collector-state.json, /data/models/
 
 ### 3.2 Exact code of `crates/logai-store/src/lib.rs` (P0 lands this verbatim)
 
-`Cargo.toml` dependencies: `logai-core`, `async-trait = "0.1"`, `chrono = { version = "0.4", features = ["serde"] }`, `serde = { version = "1", features = ["derive"] }`, `thiserror = "2"`, `uuid = { version = "1", features = ["v4", "serde"] }`, and for the `conformance` feature: `tokio = { version = "1", features = ["full"] }`.
+`Cargo.toml` dependencies: `logai-core`, `async-trait = "0.1"`, `chrono = { version = "0.4", features = ["serde"] }`, `serde = { version = "1", features = ["derive"] }`, `thiserror = "2"`, `uuid = { version = "1", features = ["v4", "serde"] }`, and for the `conformance` feature: `tokio = { version = "1", features = ["full"] }`. A second feature, `test-util`, adds `logai_store::memory::MemoryStore`: one in-memory object implementing both traits (like `SqliteStore`) that passes both conformance suites. Use it as the fake store in API, pipeline and runner tests. The crate dev-depends on itself with both features, so its own `cargo test` runs the suites against `MemoryStore`.
+
+The landed file also has a short doc comment on every public item; the code below shows the signatures and is otherwise exact.
 
 ```rust
 //! Storage interfaces shared by Full (ClickHouse + Qdrant) and Lite (SQLite).
@@ -138,6 +140,9 @@ pub use logai_core::{LogEntry, LogLevel};
 
 #[cfg(feature = "conformance")]
 pub mod conformance;
+
+#[cfg(feature = "test-util")]
+pub mod memory;
 
 /// Dimension of every stored vector (fastembed AllMiniLML6V2).
 pub const EMBEDDING_DIM: usize = 384;
@@ -441,15 +446,31 @@ pub trait LogSink: Send + Sync + 'static {
 
 ### 3.4 Conformance suite (P0 writes, P1 and P2 must pass)
 
-`logai-store` feature `conformance` provides `pub mod conformance` with one `pub async fn` per case and two macros that expand into one `#[tokio::test]` per case:
+`logai-store` feature `conformance` provides `pub mod conformance` with one `pub async fn` per case (`l01_empty_store(store: Arc<dyn LogStore>)` to `v10_ensure_ready_twice(store: Arc<dyn VectorStore>)`) and two macros that expand into one plain `#[test]` per case. Each test runs its case on a fresh 4-worker multi-thread tokio runtime (`conformance::run_case`), so the backend crate needs no tokio test macros:
 
 ```rust
 // in a backend crate's tests/conformance.rs
 logai_store::log_store_conformance!(|| async { make_fresh_store().await as Arc<dyn LogStore> });
 logai_store::vector_store_conformance!(|| async { make_fresh_store().await as Arc<dyn VectorStore> });
+
+// Full backends: the closure may return Option<Arc<dyn ...>>; None prints "skipped" and passes.
+logai_store::log_store_conformance!(|| async {
+    let url = std::env::var("STRATUM_TEST_CLICKHOUSE_URL").ok()?;
+    let db = format!("logai_test_{}", uuid::Uuid::new_v4().simple());
+    Some(Arc::new(ClickHouseLogStore::new(&url, &db)) as Arc<dyn LogStore>)
+});
 ```
 
-Each case gets a brand-new empty store from the closure (SQLite: a temp directory; ClickHouse: database `logai_test_<uuid>`; Qdrant: collection `test_<uuid>`). Full-backend tests read `STRATUM_TEST_CLICKHOUSE_URL` and `STRATUM_TEST_QDRANT_URL`; when unset they print "skipped" and pass, so `cargo test --workspace` stays green without services. They are not `#[ignore]`d.
+Each case gets a brand-new empty store from the closure (SQLite: a temp directory; ClickHouse: database `logai_test_<uuid>`; Qdrant: collection `test_<uuid>`). Every case calls `ensure_ready` itself first, so the closure does not have to. Full-backend tests read `STRATUM_TEST_CLICKHOUSE_URL` and `STRATUM_TEST_QDRANT_URL`; when unset the closure returns `None`, the case prints "skipped" and passes, so `cargo test --workspace` stays green without services. They are not `#[ignore]`d. Both macros may be used in one file (case names do not clash).
+
+Contract details the suite pins down:
+
+- `text` that is only whitespace means no text filter. Matching may be wider than "start of a word" (ClickHouse substring search passes); the suite checks whole words, prefixes, AND, and that hostile input (also `%`, `_`, `(`, `NOT`, `OR`) neither errors nor matches every row.
+- `LogStats::storage_bytes` is not checked.
+- Point ids above `i64::MAX` round trip (`u64::MAX - 6` and `1 << 63` are in the fixtures), which matters for SQLite's signed ids.
+- `VectorPayload::timestamp` is cut to milliseconds on `upsert` and `touch`, like log timestamps.
+- An `upsert` batch with one wrong-length vector fails with `InvalidInput` and stores nothing.
+- `upsert(vec![])`, `touch(vec![])`, `existing_ids(&[])` and `insert_batch(&[])` succeed.
 
 LogStore cases:
 
@@ -703,8 +724,8 @@ CREATE VIRTUAL TABLE vec_logs USING vec0(
 
 ### 4.7 Embedding dedup
 
-- Dedup id: `logai_embed::dedup_id(service, level, message)` = `xxh3_64` of `service + "\x1f" + level_str + "\x1f" + normalize_message(message)`. The id is persistent, so the hash function and normalization are part of the storage format (changing them only creates new points; old ones age out).
-- `normalize_message`: replace UUIDs with `<uuid>`, hex runs of 8+ characters with `<hex>`, IPv4 addresses (optional port) with `<ip>`, ISO-8601 timestamps with `<ts>`, remaining digit runs (with decimals) with `<n>`; collapse whitespace; cut at 512 bytes on a char boundary. Unit-tested with fixed examples.
+- Dedup id: `logai_embed::dedup_id(service, level, message)` = `xxh3_64` (seed 0) of `service + "\x1f" + level_str + "\x1f" + normalize_message(message)`. The id is persistent, so the hash function and normalization are part of the storage format (changing them only creates new points; old ones age out). Golden values in `logai-embed`'s tests were cross-checked with the reference C tool (`printf 'api\x1fError\x1fconnection refused' | xxhsum -H3` gives `96fa639a3d5127cf`).
+- `normalize_message`, in this order: UUIDs become `<uuid>`; ISO-8601 dates and timestamps (`2026-12-16`, optional `T` or space time, fraction, `Z` or offset) become `<ts>`; IPv4 addresses (optional port) `<ip>`; hex runs of 8+ characters `<hex>`, but only with a `0x` prefix or a mix of digits and letters, so words like `feedface` and plain numbers are not hex; remaining ASCII digit runs (with decimals) `<n>`. Then whitespace is collapsed to single spaces and trimmed, and the result is cut at 512 bytes on a char boundary (trailing space removed). Normalizing twice changes nothing. Unit-tested with fixed examples.
 - The vector embeds the first message seen; repeats update `timestamp`, `log_id`, `occurrences` through `touch` (throttled, section 5.3).
 - Lite: dedup on (`STRATUM_EMBED_DEDUP=true` default). Full: off by default (one point per log, as today); same variable turns it on.
 
@@ -739,21 +760,43 @@ pub enum EmbedError {
     Failed(String),
 }
 
-pub struct Embedder { /* OnceCell<Mutex<TextEmbedding>>, load state */ }
+pub const MAX_TEXTS_PER_LOCK: usize = 64;
+pub const LOAD_RETRY_INTERVAL: Duration = Duration::from_secs(300);
+pub const MAX_NORMALIZED_BYTES: usize = 512;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EmbedState {
+    Loading,
+    Ready,
+    /// Last load attempt failed. spawn_load keeps this state while it waits to retry.
+    Failed(String),
+}
+impl EmbedState {
+    pub fn as_str(&self) -> &'static str; // "loading" | "ready" | "failed", for /api/status
+    pub fn error(&self) -> Option<&str>;  // the Failed message
+}
+
+pub struct Embedder { /* OnceLock<Arc<Mutex<TextEmbedding>>>, watch::Sender<EmbedState> */ }
 impl Embedder {
-    /// Starts loading on a blocking thread and returns at once (Lite).
-    /// A failed load is retried every 5 minutes.
+    /// Starts loading on its own OS thread and returns at once (Lite).
+    /// A failed load is retried every 5 minutes. Needs no tokio runtime and
+    /// never delays runtime shutdown; the thread stops once the Embedder is dropped.
     pub fn spawn_load(cache_dir: Option<PathBuf>) -> Arc<Self>;
     /// Loads and waits (Full binaries, same startup behaviour as today).
     pub async fn load(cache_dir: Option<PathBuf>) -> Result<Arc<Self>, EmbedError>;
-    pub fn state(&self) -> EmbedState; // Loading | Ready | Failed(String)
-    /// NotReady while loading. Runs on spawn_blocking.
+    pub fn state(&self) -> EmbedState;
+    /// NotReady while loading, LoadFailed after a failed load. Runs on spawn_blocking.
     pub async fn embed_query(&self, text: &str) -> Result<Vec<f32>, EmbedError>;
-    /// Waits until ready. Runs on spawn_blocking, at most 64 texts per lock.
+    /// Waits until ready, also while a failed load waits to retry (drop the
+    /// future to give up). Runs on spawn_blocking, at most 64 texts per lock.
     pub async fn embed_batch(&self, texts: Vec<String>) -> Result<Vec<Vec<f32>>, EmbedError>;
     /// Deterministic hash-based vectors, no model download. Feature "test-util".
+    /// Unit length; texts that share words get similar vectors. Starts Ready.
     #[cfg(feature = "test-util")]
     pub fn fake() -> Arc<Self>;
+    /// Drives a fake's state to test NotReady/LoadFailed paths. No-op on a real one.
+    #[cfg(feature = "test-util")]
+    pub fn fake_set_state(&self, state: EmbedState);
 }
 pub fn embedding_text(service: &str, level: LogLevel, message: &str) -> String; // "service:{} level:{:?} {}"
 pub fn normalize_message(message: &str) -> String;
@@ -762,6 +805,8 @@ pub fn point_id_for_log(id: Uuid) -> u64; // first 8 bytes, big-endian
 ```
 
 `cache_dir: None` means fastembed's default, which honours `FASTEMBED_CACHE_DIR` (the existing Dockerfile sets it). The API maps `NotReady` and `LoadFailed` to HTTP 503 with the message.
+
+Dependencies: `logai-core`, `fastembed = "5"`, `regex`, `thiserror`, `tokio` (`rt`, `sync`), `tracing`, `uuid`, `xxhash-rust = { version = "0.8", features = ["xxh3"] }`. Dev: itself with `test-util`, and `logai-store` for the `DIM` test (no normal dependency on `logai-store`, as in section 2.1).
 
 Measured: model files 87 MB, 256 texts embedded in 180 ms on this machine, vectors are unit length (Appendix A.4).
 
@@ -1317,7 +1362,7 @@ Creates:
 
 Edits: `crates/logai-core/src/lib.rs` (`pub mod sink; pub use sink::*;`), `crates/logai-core/Cargo.toml`, root `Cargo.toml` (members).
 
-Acceptance: `cargo test --workspace` green; the conformance module compiles and its cases run against nothing yet (a trivial in-test fake is not required); `dedup_id` is stable across runs (golden values in a test).
+Acceptance: `cargo test --workspace` green; the conformance module compiles and both suites pass against `logai_store::memory::MemoryStore` (feature `test-util`), which P1 and P6 reuse as their fake store; `dedup_id` is stable across runs (golden values in a test).
 
 Until P0 merges, P2, P3 and P6 code against the signatures in this document.
 
