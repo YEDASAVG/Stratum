@@ -243,17 +243,36 @@ if [ "${STRATUM_BUILD_FROM_SOURCE:-0}" = "1" ]; then
     echo -e "${YELLOW}STRATUM_BUILD_FROM_SOURCE=1 is set, skipping the image download.${NC}"
     build_from_source
 else
+    # Stratum's own images (GHCR) decide whether to build from source. The
+    # infrastructure images (Docker Hub) are pulled on their own, so a Docker
+    # Hub problem is not mistaken for a missing Stratum release.
     echo -e "${YELLOW}Downloading prebuilt images (version: ${STRATUM_IMAGE_TAG})...${NC}"
     echo ""
-    if docker compose pull; then
+    if docker compose pull api worker anomaly dashboard; then
+        STRATUM_PULLED=1
+    else
+        STRATUM_PULLED=0
+    fi
+
+    echo ""
+    echo -e "${YELLOW}Downloading infrastructure images (NATS, ClickHouse, Qdrant)...${NC}"
+    echo ""
+    if ! docker compose pull nats clickhouse qdrant; then
+        echo ""
+        echo -e "${YELLOW}! Could not download the infrastructure images from Docker Hub.${NC}"
+        echo -e "  This is usually a Docker Hub rate limit or a network problem, not a Stratum issue."
+        echo -e "  Continuing: images already on this machine are used, and starting will retry the download."
+    fi
+
+    if [ "$STRATUM_PULLED" = "1" ]; then
         echo ""
         echo -e "${YELLOW}Starting services...${NC}"
         docker compose up -d
     else
         echo ""
-        echo -e "${YELLOW}! Could not download the prebuilt images for version '${STRATUM_IMAGE_TAG}'.${NC}"
-        echo -e "  Either there is no network access to ghcr.io, or no images are published"
-        echo -e "  for this version yet. Falling back to building from source."
+        echo -e "${YELLOW}! Could not download the Stratum images for version '${STRATUM_IMAGE_TAG}' from ghcr.io.${NC}"
+        echo -e "  Possible reasons: no network access to ghcr.io, no images published for this"
+        echo -e "  version yet, or the images are not public yet. Falling back to building from source."
         echo ""
         build_from_source
     fi

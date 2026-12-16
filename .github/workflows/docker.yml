@@ -1,11 +1,13 @@
 name: Docker images
 
-# Checks that both images still build (linux/amd64 only, nothing is pushed)
-# when a change touches the Dockerfiles, Rust code, dashboard or Compose files.
+# Checks that both images still build (nothing is pushed) when a change
+# touches the Dockerfiles, Rust code, dashboard or Compose files.
 #
-# Pushes to main also save the build cache. Pull requests and release builds
-# read it, so a change that only touches the dashboard rebuilds the backend
-# from cache in seconds.
+# Pull requests build linux/amd64 only, to keep CI quick. Pushes to main build
+# linux/amd64 and linux/arm64 and save the build cache for both. Pull requests
+# and release builds read that cache, so a change that only touches the
+# dashboard rebuilds the backend from cache in seconds, and releases do not
+# compile every Rust dependency from scratch.
 
 on:
   push:
@@ -52,17 +54,23 @@ jobs:
         run: docker compose -f docker-compose.yml -f docker-compose.build.yml config -q
 
   build:
-    name: Build ${{ matrix.image }} (linux/amd64)
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
+    name: Build ${{ matrix.image }} (${{ matrix.platform }})
+    runs-on: ${{ matrix.platform == 'linux/arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
+        image: [stratum, stratum-dashboard]
+        # arm64 only on main, where it fills the cache release builds read
+        platform: ${{ fromJSON(github.event_name == 'push' && '["linux/amd64","linux/arm64"]' || '["linux/amd64"]') }}
         include:
           - image: stratum
             context: .
           - image: stratum-dashboard
             context: ./dashboard
+    env:
+      # Cache scope suffix, the same as release.yml uses
+      PAIR: ${{ matrix.platform == 'linux/arm64' && 'linux-arm64' || 'linux-amd64' }}
     steps:
       - uses: actions/checkout@v6
 
@@ -72,9 +80,9 @@ jobs:
         uses: docker/build-push-action@v7
         with:
           context: ${{ matrix.context }}
-          platforms: linux/amd64
+          platforms: ${{ matrix.platform }}
           tags: ghcr.io/yedasavg/${{ matrix.image }}:ci
           outputs: type=cacheonly
           # Same scope names as release.yml, so tag builds reuse this cache
-          cache-from: type=gha,scope=${{ matrix.image }}-linux-amd64
-          cache-to: ${{ github.event_name == 'push' && format('type=gha,mode=max,scope={0}-linux-amd64', matrix.image) || '' }}
+          cache-from: type=gha,scope=${{ matrix.image }}-${{ env.PAIR }}
+          cache-to: ${{ github.event_name == 'push' && format('type=gha,mode=max,scope={0}-{1}', matrix.image, env.PAIR) || '' }}

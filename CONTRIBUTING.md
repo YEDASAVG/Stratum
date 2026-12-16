@@ -49,6 +49,10 @@ Parsers live in `crates/logai-core/src/parser/`. A new parser needs:
 3. Tests with a few real-looking sample lines. Small synthetic fixtures can go in
    `crates/logai-core/tests/fixtures/`. Please never commit real logs with private data.
 
+## Releases
+
+Maintainers: see [RELEASING.md](RELEASING.md) for the release checklist (tag only a green commit on `main`, and make new GHCR packages public after the first release).
+
 ## Good places to start
 
 Look for issues labeled [good first issue](https://github.com/YEDASAVG/Stratum/labels/good%20first%20issue)

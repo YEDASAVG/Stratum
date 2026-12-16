@@ -9,7 +9,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Prebuilt Docker images on GitHub Container Registry for linux/amd64 and linux/arm64: `ghcr.io/yedasavg/stratum` (API, worker, anomaly runner and CLI tools) and `ghcr.io/yedasavg/stratum-dashboard`. A fresh install pulls them instead of compiling Rust, so it starts in about a minute ([#13](https://github.com/YEDASAVG/Stratum/issues/13)).
 - `STRATUM_VERSION` in `.env` pins which image release Compose runs (default `latest`) ([#13](https://github.com/YEDASAVG/Stratum/issues/13)).
 - `docker-compose.build.yml` builds the images from source: `docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build` ([#13](https://github.com/YEDASAVG/Stratum/issues/13)).
-- A release workflow publishes the images on every `v*` tag, and pull requests that touch the Dockerfiles, Rust code, dashboard or Compose files now check that both images still build ([#13](https://github.com/YEDASAVG/Stratum/issues/13)).
+- A release workflow publishes the images on every `vX.Y.Z` tag once CI has passed on that commit (see `RELEASING.md`), and pull requests that touch the Dockerfiles, Rust code, dashboard or Compose files now check that both images still build ([#13](https://github.com/YEDASAVG/Stratum/issues/13)).
 
 ### Fixed
 - The dashboard now works when opened from another machine. The browser calls the dashboard's own `/api` routes and the dashboard server forwards them to the API, so no host or IP is baked into the build and `STRATUM_HOST` is no longer needed ([#12](https://github.com/YEDASAVG/Stratum/issues/12)).
@@ -22,7 +22,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Changed
 - The dashboard Docker image pins pnpm 10.8.1 instead of the latest release, for reproducible builds.
-- `setup.sh` downloads the prebuilt images instead of building them. If the download fails (no network access to ghcr.io, or no images for that version yet) it says so and builds from source. `STRATUM_BUILD_FROM_SOURCE=1 ./setup.sh` always builds ([#13](https://github.com/YEDASAVG/Stratum/issues/13)).
+- `setup.sh` downloads the prebuilt images instead of building them. If the Stratum images cannot be downloaded (no network access to ghcr.io, no images for that version yet, or the images are not public yet) it says so and builds from source. Docker Hub problems with the infrastructure images are reported separately. `STRATUM_BUILD_FROM_SOURCE=1 ./setup.sh` always builds ([#13](https://github.com/YEDASAVG/Stratum/issues/13)).
 - The backend image now runs as a non-root user (uid 10001), pins Rust 1.100.1 instead of `rust:latest`, and caches compiled dependencies properly with cargo-chef, so a code-only change rebuilds only Stratum's own crates instead of every dependency ([#13](https://github.com/YEDASAVG/Stratum/issues/13)).
 - The embedding model cache path is now actually set inside the image (`FASTEMBED_CACHE_DIR`; the old `FASTEMBED_CACHE_PATH` was never read) ([#13](https://github.com/YEDASAVG/Stratum/issues/13)).
 - `start.sh` only starts the infrastructure containers (NATS, ClickHouse, Qdrant), since it runs the Stratum services on the host. Before, it also started the full Docker stack, which clashed with `./dev.sh` on port 3000 ([#13](https://github.com/YEDASAVG/Stratum/issues/13)).

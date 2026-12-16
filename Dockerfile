@@ -7,8 +7,9 @@
 # Dependencies are compiled in their own layer with cargo-chef, so changing
 # code under crates/ only rebuilds the workspace crates, not all of crates.io.
 
-# Pinned toolchain. Keep it at or above 1.85 (edition 2024 crates and the
-# pinned `time` crate need it). Bump together with the cargo-chef version.
+# Pinned toolchain. Keep it at or above 1.85, which edition 2024 crates
+# (logai-api, logai-worker, logai-anomaly) need. Bump together with the
+# cargo-chef version.
 ARG RUST_VERSION=1.100.1
 ARG CARGO_CHEF_VERSION=0.1.78
 

@@ -4,18 +4,23 @@ name: Release images
 #   ghcr.io/yedasavg/stratum            (API, worker, anomaly runner, CLI tools)
 #   ghcr.io/yedasavg/stratum-dashboard  (Next.js dashboard)
 #
-# A v* tag builds both images for linux/amd64 and linux/arm64 on native
+# A vX.Y.Z tag builds both images for linux/amd64 and linux/arm64 on native
 # runners, pushes each platform by digest, then joins them into one
-# multi-arch tag. Tags: X.Y.Z, X.Y and latest. Pre-releases such as
-# v0.2.0-rc.1 only get X.Y.Z-rc.1.
+# multi-arch tag. Tags: X.Y.Z and X.Y, plus latest when this is the highest
+# final release. Pre-releases such as v0.2.0-rc.1 only get 0.2.0-rc.1.
+#
+# Before building, the check job makes sure the tag is a valid version and
+# that CI passed on the tagged commit. See RELEASING.md.
 #
 # Running it by hand (Actions > Release images > Run workflow) is a dry run:
 # it builds both images for both platforms and pushes nothing.
 
 on:
   push:
+    # Only version tags. The check job below validates the exact format.
     tags:
-      - "v*"
+      - "v[0-9]+.[0-9]+.[0-9]+"
+      - "v[0-9]+.[0-9]+.[0-9]+-*"
   workflow_dispatch:
 
 permissions:
@@ -31,10 +36,83 @@ env:
   IMAGE_PREFIX: ghcr.io/yedasavg
 
 jobs:
+  check:
+    name: Check tag and CI
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      latest: ${{ steps.version.outputs.latest }}
+    steps:
+      - uses: actions/checkout@v6
+        if: github.event_name == 'push'
+        with:
+          # All tags, to work out whether this release is the newest one
+          fetch-depth: 0
+
+      - name: Validate the tag and decide on latest
+        id: version
+        if: github.event_name == 'push'
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          semver='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$'
+          if [[ ! "$TAG" =~ $semver ]]; then
+            echo "::error::Tag '$TAG' is not a version like v1.2.3 or v1.2.3-rc.1. Nothing was published."
+            exit 1
+          fi
+          latest=false
+          if [[ "$TAG" != *-* ]]; then
+            # latest only moves forward: a patch for an older line keeps it
+            newest=$(git tag --list 'v*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1)
+            if [ "$newest" = "$TAG" ]; then
+              latest=true
+            fi
+          fi
+          echo "Tag $TAG is valid. Move latest: $latest"
+          echo "latest=$latest" >> "$GITHUB_OUTPUT"
+
+      - name: Wait for CI to pass on the tagged commit
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          # Checks ci.yml runs for this exact commit. Waits up to 30 minutes
+          # while a run is still going, then gives up.
+          for attempt in $(seq 1 60); do
+            runs=$(gh api "repos/${REPO}/actions/workflows/ci.yml/runs?head_sha=${SHA}&per_page=100" \
+              --jq '[.workflow_runs[] | {status, conclusion}]')
+            if jq -e 'any(.[]; .conclusion == "success")' <<< "$runs" > /dev/null; then
+              echo "CI passed on ${SHA}."
+              exit 0
+            fi
+            if jq -e 'any(.[]; .status != "completed")' <<< "$runs" > /dev/null; then
+              echo "CI is still running on ${SHA} (check ${attempt}/60), waiting 30s..."
+              sleep 30
+              continue
+            fi
+            # A tag pushed right after main may arrive before CI has started
+            if [ "$(jq 'length' <<< "$runs")" -eq 0 ] && [ "$attempt" -le 4 ]; then
+              echo "No CI run for ${SHA} yet (check ${attempt}/60), waiting 30s..."
+              sleep 30
+              continue
+            fi
+            echo "::error::No successful CI run for ${SHA}. Tag a commit on main after CI is green, or re-run CI and then this workflow."
+            exit 1
+          done
+          echo "::error::CI did not finish on ${SHA} within 30 minutes. Re-run this workflow once it is green."
+          exit 1
+
   build:
     name: Build ${{ matrix.image }} (${{ matrix.platform }})
+    needs: check
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
+    # arm64 builds from scratch when main has no arm64 cache yet
+    timeout-minutes: 90
     permissions:
       contents: read
       packages: write
@@ -100,11 +178,12 @@ jobs:
           tags: ${{ env.IMAGE_PREFIX }}/${{ matrix.image }}
           # Tag pushes upload the image by digest. A manual run only builds.
           outputs: ${{ github.event_name == 'push' && 'type=image,push-by-digest=true,name-canonical=true,push=true' || 'type=cacheonly' }}
-          # One cache per image and platform. Tag builds can read caches saved
-          # on main: docker.yml saves amd64 there, and a manual run of this
-          # workflow on main saves both platforms.
+          # One cache per image and platform, saved by docker.yml on main
+          # (both platforms). Tag runs only read it: a cache saved under a tag
+          # cannot be read by any other ref and would push main's out. A
+          # manual run on a branch saves its cache like docker.yml does.
           cache-from: type=gha,scope=${{ matrix.image }}-${{ env.PLATFORM_PAIR }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.image }}-${{ env.PLATFORM_PAIR }}
+          cache-to: ${{ github.ref_type == 'branch' && format('type=gha,mode=max,scope={0}-{1}', matrix.image, env.PLATFORM_PAIR) || '' }}
 
       - name: Export digest
         if: github.event_name == 'push'
@@ -118,15 +197,19 @@ jobs:
         if: github.event_name == 'push'
         uses: actions/upload-artifact@v7
         with:
+          # The "-linux-" part keeps "stratum" from matching
+          # "stratum-dashboard" artifacts in the merge job's pattern.
           name: digests-${{ matrix.image }}-${{ env.PLATFORM_PAIR }}
           path: ${{ runner.temp }}/digests/*
           if-no-files-found: error
-          retention-days: 1
+          overwrite: true
+          # Long enough to re-run only the merge job after a failure
+          retention-days: 7
 
   merge:
     name: Publish ${{ matrix.image }}
     if: github.event_name == 'push'
-    needs: build
+    needs: [check, build]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -145,7 +228,9 @@ jobs:
         uses: actions/download-artifact@v8
         with:
           path: ${{ runner.temp }}/digests
-          pattern: digests-${{ matrix.image }}-*
+          # Platform pairs always start with "linux-", so "stratum" never
+          # picks up the "stratum-dashboard" digests.
+          pattern: digests-${{ matrix.image }}-linux-*
           merge-multiple: true
 
       - name: Log in to GHCR
@@ -165,13 +250,14 @@ jobs:
           DOCKER_METADATA_ANNOTATIONS_LEVELS: index
         with:
           images: ${{ env.IMAGE_PREFIX }}/${{ matrix.image }}
-          # latest is added only for final releases (no "-" in the tag)
+          # latest is decided by the check job: final releases only, and only
+          # when this is the highest version tagged so far
           flavor: |
             latest=false
           tags: |
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
-            type=raw,value=latest,enable=${{ !contains(github.ref_name, '-') }}
+            type=raw,value=latest,enable=${{ needs.check.outputs.latest == 'true' }}
           annotations: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.description=${{ matrix.description }}

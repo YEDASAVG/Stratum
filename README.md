@@ -111,7 +111,7 @@ docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
 # or: STRATUM_BUILD_FROM_SOURCE=1 ./setup.sh
 ```
 
-If the download fails (no network access to ghcr.io, or no images published for that version yet), `setup.sh` says so and builds from source automatically.
+If the Stratum images cannot be downloaded (no network access to ghcr.io, no images published for that version yet, or the images are not public yet), `setup.sh` says so and builds from source automatically.
 
 ---
 
