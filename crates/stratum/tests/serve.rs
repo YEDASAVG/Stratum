@@ -646,9 +646,9 @@ async fn host_allowlist_blocks_other_hosts() {
         let r = get(host.clone()).send().await.unwrap();
         assert_eq!(r.status(), StatusCode::OK, "{host}");
     }
-    // With a list, other local names are not added automatically.
+    // A list adds names; home-network names keep working next to it.
     let r = get("tower.lan".into()).send().await.unwrap();
-    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    assert_eq!(r.status(), StatusCode::OK);
     // Docker probes /health with any host.
     let r = c
         .get(server.url("/health"))
@@ -657,6 +657,47 @@ async fn host_allowlist_blocks_other_hosts() {
         .await
         .unwrap();
     assert_eq!(r.status(), StatusCode::OK);
+    server.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_right_key_skips_the_host_rule() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(
+        dir.path(),
+        &[("LOGAI_API_KEY", "a-long-enough-test-key")],
+        Overrides::default(),
+    )
+    .await;
+    let c = client();
+    let get = |host: &str| {
+        c.get(server.url("/api/stats"))
+            .header(HOST, host.to_string())
+    };
+    // A remote collector using a Tailscale or proxy name, with the key.
+    for host in ["tower.tail1234.ts.net", "logs.example.com"] {
+        let r = get(host)
+            .header("X-API-Key", "a-long-enough-test-key")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK, "{host}");
+        let r = get(host)
+            .basic_auth("stratum", Some("a-long-enough-test-key"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK, "{host}");
+    }
+    // Without the key (what a DNS rebinding page has), the name is refused.
+    let r = get("logs.example.com").send().await.unwrap();
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    let r = get("logs.example.com")
+        .header("X-API-Key", "wrong")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
     server.stop().await.unwrap();
 }
 

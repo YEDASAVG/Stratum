@@ -26,6 +26,9 @@ Pushing a version tag runs `.github/workflows/release.yml`, which publishes
    push only when image files changed; for a commit that changed none (docs
    only, for example), start "Docker images" by hand on `main` from the
    Actions tab before tagging, or re-run "Release images" after it passed.
+   A run started by hand checks the newest commit on `main`, so always tag
+   the newest commit on `main`; tagging an older one can leave it with no
+   `docker.yml` run, and the release then stops after about 2 minutes.
 5. Create the GitHub release from the tag, using the CHANGELOG section.
 
 ## First release of a package only: make it public

@@ -568,7 +568,7 @@ fn log_auth_mode(guard: &Guard, cfg: &ServeConfig) {
             "STRATUM_ALLOWED_HOSTS is empty: only IP addresses, localhost, single-label names and local names (.lan, .local, .home, .home.arpa, .internal, .localdomain) are served. Add any other name you open Stratum with to STRATUM_ALLOWED_HOSTS."
         );
     } else {
-        info!(hosts = ?cfg.allowed_hosts, "Host names allowed (plus localhost and IP addresses)");
+        info!(hosts = ?cfg.allowed_hosts, "Host names allowed (plus IP addresses, localhost and local names)");
     }
 }
 

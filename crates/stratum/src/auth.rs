@@ -135,6 +135,16 @@ impl Guard {
         true
     }
 
+    /// True when a key is set and the request carries it. A DNS rebinding
+    /// page cannot know the key, so such a request skips the host rule
+    /// (remote collectors and scripts may use any name, such as a
+    /// Tailscale or reverse proxy name).
+    pub fn has_valid_key(&self, headers: &HeaderMap) -> bool {
+        self.api_key
+            .as_deref()
+            .is_some_and(|key| check_credentials(headers, key) == Credentials::Valid)
+    }
+
     /// The auth step: credentials first, so the right key always passes,
     /// even from an address that is blocked for wrong ones.
     pub fn authorize(&self, headers: &HeaderMap, ip: IpAddr, now: Instant) -> AuthDecision {
@@ -269,16 +279,16 @@ pub fn is_local_name(name: &str) -> bool {
     if name.is_empty()
         || !name
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
     {
         return false;
     }
     !name.contains('.') || LOCAL_SUFFIXES.iter().any(|s| name.ends_with(s))
 }
 
-/// The host rule. With a list: an entry with a port must match host and
-/// port, one without a port matches the host on any port; `localhost` and
-/// IP addresses are always allowed. Without a list: [`is_local_name`].
+/// The host rule. [`is_local_name`] names always pass. A list adds more
+/// names: an entry with a port must match host and port, one without a port
+/// matches the host on any port.
 /// A request without any host is allowed only without a list (no browser
 /// sends one, so it cannot be a rebinding attack).
 pub fn host_allowed(list: &[String], host: Option<&str>) -> bool {
@@ -287,10 +297,7 @@ pub fn host_allowed(list: &[String], host: Option<&str>) -> bool {
     };
     let (name, full) = parse_host(host);
     // A malformed port leaves the colon in `name`, which no rule accepts.
-    if list.is_empty() {
-        return is_local_name(&name);
-    }
-    if is_ip_literal(&name) || is_localhost(&name) {
+    if is_local_name(&name) {
         return true;
     }
     list.iter().any(|entry| {
@@ -395,7 +402,7 @@ pub async fn guard(State(guard): State<Arc<Guard>>, req: Request, next: Next) ->
     }
 
     let host = request_host(&req);
-    if !guard.host_allowed(host.as_deref()) {
+    if !guard.host_allowed(host.as_deref()) && !guard.has_valid_key(req.headers()) {
         if let Some(h) = host.as_deref() {
             guard.note_refused_host(h);
         }
@@ -530,8 +537,11 @@ mod tests {
         ] {
             assert!(host_allowed(&list, Some(host)), "{host}");
         }
-        // Only names from the list; the local-name rule does not apply.
-        for host in ["tower", "nas.lan", "unraid.local", "127.0.0.1:abc"] {
+        // The local-name rule still applies next to the list.
+        for host in ["tower", "nas.lan", "unraid.local", "my_box"] {
+            assert!(host_allowed(&list, Some(host)), "{host}");
+        }
+        for host in ["evil.example", "127.0.0.1:abc", "tower.tail1234.ts.net"] {
             assert!(!host_allowed(&list, Some(host)), "{host}");
         }
     }
@@ -555,6 +565,8 @@ mod tests {
             "box.home.arpa",
             "db.internal",
             "pi.localdomain",
+            "my_box",
+            "nas_01.lan",
         ] {
             assert!(host_allowed(&[], Some(host)), "{host}");
         }
@@ -569,7 +581,8 @@ mod tests {
             "[::1",
             "::1",
             "",
-            "bad_name",
+            "bad name",
+            "tower.tail1234.ts.net",
         ] {
             assert!(!host_allowed(&[], Some(host)), "{host}");
         }

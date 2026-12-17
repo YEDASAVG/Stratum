@@ -337,9 +337,26 @@ fn build_client(api_key: Option<&str>) -> Result<reqwest::Client, Box<dyn std::e
 /// Why `/api/stats` gave no mode.
 #[derive(Debug, PartialEq)]
 enum ModeError {
-    /// 401 or 403: the API wants a (different) key.
-    Auth(reqwest::StatusCode),
+    /// 401, 403 or 429: the API refuses us. Carries the server's own
+    /// explanation when it gave one.
+    Refused(reqwest::StatusCode, Option<String>),
     Other(String),
+}
+
+/// Plain words for an API that refuses the CLI.
+fn refused_hint(status: reqwest::StatusCode, message: Option<&str>) -> String {
+    match status {
+        reqwest::StatusCode::UNAUTHORIZED => {
+            format!("wrong or missing API key ({status}): set LOGAI_API_KEY or pass --api-key")
+        }
+        reqwest::StatusCode::TOO_MANY_REQUESTS => {
+            format!("too many wrong API keys ({status}): wait a minute, then check the key")
+        }
+        _ => format!(
+            "refused ({status}): {}",
+            message.unwrap_or("check the API key and STRATUM_ALLOWED_HOSTS")
+        ),
+    }
 }
 
 /// Which runtime answers at `api_url`, from `/api/stats`. `Ok(None)` when
@@ -351,8 +368,16 @@ async fn api_mode(client: &reqwest::Client, api_url: &str) -> Result<Option<Stri
         .await
         .map_err(|e| ModeError::Other(e.to_string()))?;
     let status = resp.status();
-    if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
-        return Err(ModeError::Auth(status));
+    if status == reqwest::StatusCode::UNAUTHORIZED
+        || status == reqwest::StatusCode::FORBIDDEN
+        || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+    {
+        let message = resp
+            .json::<serde_json::Value>()
+            .await
+            .ok()
+            .and_then(|v| v.get("error")?.as_str().map(str::to_string));
+        return Err(ModeError::Refused(status, message));
     }
     if !status.is_success() {
         return Err(ModeError::Other(format!("HTTP {status}")));
@@ -380,13 +405,13 @@ async fn check_status(
             println!("{}", "✓ Running".green());
             match api_mode(client, api_url).await {
                 Ok(mode) => mode,
-                Err(ModeError::Auth(status)) => {
+                Err(ModeError::Refused(status, message)) => {
                     // The API runs but refuses us: probing ClickHouse, Qdrant
                     // and NATS would only add confusing lines.
                     println!(
-                        "  {} wrong or missing API key ({}): set LOGAI_API_KEY or pass --api-key",
+                        "  {} {}",
                         "✗".red(),
-                        status
+                        refused_hint(status, message.as_deref())
                     );
                     println!();
                     return Ok(());
@@ -1634,13 +1659,40 @@ mod tests {
         let client = build_client(Some("wrong")).unwrap();
         assert_eq!(
             api_mode(&client, &base).await,
-            Err(ModeError::Auth(reqwest::StatusCode::UNAUTHORIZED))
+            Err(ModeError::Refused(
+                reqwest::StatusCode::UNAUTHORIZED,
+                Some("x".into())
+            ))
         );
-        let (base, _) = fake_server(|_| reply("403 Forbidden", r#"{"error":"x"}"#)).await;
+        let (base, _) = fake_server(|_| {
+            reply(
+                "403 Forbidden",
+                r#"{"error":"This host name is not allowed.","code":403}"#,
+            )
+        })
+        .await;
+        let r = api_mode(&client, &base).await;
         assert_eq!(
-            api_mode(&client, &base).await,
-            Err(ModeError::Auth(reqwest::StatusCode::FORBIDDEN))
+            r,
+            Err(ModeError::Refused(
+                reqwest::StatusCode::FORBIDDEN,
+                Some("This host name is not allowed.".into())
+            ))
         );
+        let Err(ModeError::Refused(status, message)) = r else {
+            unreachable!()
+        };
+        assert!(refused_hint(status, message.as_deref()).contains("host name"));
+        let (base, _) = fake_server(|_| reply("429 Too Many Requests", "{}")).await;
+        let r = api_mode(&client, &base).await;
+        assert_eq!(
+            r,
+            Err(ModeError::Refused(
+                reqwest::StatusCode::TOO_MANY_REQUESTS,
+                None
+            ))
+        );
+        assert!(refused_hint(reqwest::StatusCode::TOO_MANY_REQUESTS, None).contains("too many"));
         let (base, _) = fake_server(|_| reply("500 Internal Server Error", "{}")).await;
         assert!(matches!(
             api_mode(&client, &base).await,
