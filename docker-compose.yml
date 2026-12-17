@@ -4,7 +4,7 @@
 # For a single-container setup (home labs), see docker-compose.lite.yml.
 #
 # Stratum's own services use prebuilt images from GHCR (linux/amd64 and
-# linux/arm64). Set STRATUM_VERSION in .env to pin a release, e.g. 0.2.0.
+# linux/arm64). Set STRATUM_VERSION in .env to pin a release, e.g. 0.3.0.
 # To build the images from source instead:
 #   docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
 

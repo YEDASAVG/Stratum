@@ -1,6 +1,6 @@
 [package]
 name = "logai-pipeline"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "Stratum ingest pipeline: bounded in-process queue (ChannelSink) and IngestWorker, shared by Lite and the Full worker"
 
