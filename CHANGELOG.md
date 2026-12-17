@@ -5,6 +5,56 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+Planned as v0.3.0: Stratum Lite, a one-container edition for home labs, plus a built-in Docker log collector and phone alerts for both editions.
+
+### Upgrading from 0.2
+- Full installs stay Full. `./setup.sh` keeps the mode of an existing install and stops with an explanation if `STRATUM_SETUP` asks for the other one. Upgrade with `git pull && docker compose pull && docker compose up -d`; ClickHouse and Qdrant data from 0.2.0 stays readable.
+- There is no migration between Full and Lite. To try Lite, run it next to Full on another port ([docs/lite.md](docs/lite.md#upgrading-from-v020)).
+- New Qdrant points use numeric ids instead of the log's UUID. Points written by 0.2.0 keep their UUID ids and are still found by search; nothing reads ids back, so mixed ids are fine.
+- `anomaly-rules.toml` files from 0.2.0 work unchanged, and `SLACK_WEBHOOK_URL` keeps its meaning. The `[slack]` section is now optional.
+
+### Added
+- **Stratum Lite**: one container (`ghcr.io/yedasavg/stratum-lite`, linux/amd64 and linux/arm64) with the dashboard and the API on port 3000, storing logs, keyword search and vectors in one SQLite file in `/data`. About 131 MB unpacked and 53 MB compressed; 173 to 289 MB of memory at about 1.1 million logs a day in testing. Logs are kept 7 days (`STRATUM_RETENTION_DAYS`) and repeated messages share one search vector, capped at 200,000 (`STRATUM_VECTOR_MAX`). See the [Lite guide](docs/lite.md) ([#22](https://github.com/YEDASAVG/Stratum/issues/22), [#23](https://github.com/YEDASAVG/Stratum/issues/23)).
+- The `stratum` binary: `stratum serve` runs the API, the static dashboard, ingest, anomaly detection and the Docker collector in one process; `stratum collect` runs only the collector and sends to any Lite or Full API; `stratum healthcheck` and `stratum version` ([#23](https://github.com/YEDASAVG/Stratum/issues/23)).
+- Built-in Docker log collector: reads every container on the host through the Docker socket with Docker's own timestamps, remembers its place across restarts, reads the level from JSON, logfmt or a leading level word, names services from the `stratum.service` label, the Compose service or the container name, and skips containers labeled `stratum.ignore=true` (or reads only `stratum.collect=true` ones with `STRATUM_COLLECT_MODE=labeled`). Per-container rate limit of 200 lines a second with bursts of 2,000. It only sends read requests to Docker ([#6](https://github.com/YEDASAVG/Stratum/issues/6), [docs/docker-logs.md](docs/docker-logs.md)).
+- Full: optional `collector` Compose profile (`COMPOSE_PROFILES=collector`) that runs `stratum collect` against the API ([#6](https://github.com/YEDASAVG/Stratum/issues/6)).
+- Alerts to ntfy, Discord, Gotify and any webhook (JSON body, version 1), next to Slack. Each channel is one environment variable (`STRATUM_NTFY_URL`, `STRATUM_DISCORD_WEBHOOK_URL`, `STRATUM_GOTIFY_URL` with `STRATUM_GOTIFY_TOKEN`, `STRATUM_WEBHOOK_URL`) or a `[[notifiers]]` entry with `min_severity` and `notify_resolved`. A failed channel is retried every minute without resending to the others; a bad setting stops startup with a clear message; tokens, topics and webhook paths never appear in logs ([#7](https://github.com/YEDASAVG/Stratum/issues/7), [docs/notifications.md](docs/notifications.md)).
+- `POST /api/logs/batch` takes 1 to 1,000 logs in one request, in Lite and Full.
+- `GET /api/status` (Lite): embedding model state, queue, ingest counters, collector, anomaly runner and storage.
+- `/api/logs/recent` takes an optional `q` for keyword search, and `/api/stats` reports `mode`, `log_backend` and `vector_backend`, which the dashboard overview shows.
+- `docker-compose.lite.yml`, `docker-compose.lite.build.yml` (build from source) and `docker-compose.lite-proxy.yml` (read Docker through a socket proxy that allows only the collector's read calls).
+- `./setup.sh` asks Lite or Full first, with Lite as the default for new installs. `STRATUM_SETUP=lite|full` answers it in scripts; without a terminal it keeps an existing install's mode, otherwise picks Lite and says so.
+- Full: `STRATUM_RETENTION_DAYS` on the worker deletes old logs and vectors (unset keeps everything, as before). `STRATUM_EMBED_DEDUP` and `STRATUM_QUEUE_CAPACITY` are passed through too.
+- Unraid template for Stratum Lite ([unraid/stratum-lite.xml](unraid/stratum-lite.xml)) and Lite-first guides for [Unraid](docs/unraid.md) and [Proxmox](docs/proxmox.md) ([#25](https://github.com/YEDASAVG/Stratum/issues/25)).
+- The dashboard has a static build (`pnpm build:static`) for Lite; the default build stays the Full server with its API proxy ([#24](https://github.com/YEDASAVG/Stratum/issues/24)).
+
+### Changed
+- Storage now goes through shared interfaces with two backends: ClickHouse and Qdrant (Full) and SQLite with sqlite-vec (Lite). Table layout and Qdrant payloads stay compatible with 0.2.0 ([#21](https://github.com/YEDASAVG/Stratum/issues/21)).
+- The Full worker is rebuilt on a shared ingest pipeline: it stores logs in batches, retries while ClickHouse or Qdrant are down instead of dropping logs, waits for them at startup, and retries the NATS connection instead of exiting.
+- The Full worker starts storing logs right away while the embedding model downloads on the first start. In 0.2.0 logs sent during the download were lost. Logs beyond the first few thousand of that period are stored without a search vector.
+- Chat's "why" questions now read the newest 200 logs around the time in question. Before, Qdrant returned an arbitrary 200 from that window.
+- The API and the worker log each received log at `debug` instead of `info`.
+- `logai status` and `logai stats` understand Lite and print its state; with a wrong or missing key they say so instead of probing ClickHouse, Qdrant and NATS.
+
+### Fixed
+- Full: the API accepted logs while no worker was listening (after a reboot, or while the worker restarted), and NATS dropped them. The worker now sends a heartbeat and the API answers `503` with `Retry-After` until it hears one, which narrows that window from unlimited to at most 10 seconds after a worker crash. The `worker` service also has a health check and a 30 second stop grace period.
+- The `level` filter on `/api/search` is now applied. The dashboard sent it, but it was ignored.
+- `/api/search` answers `400` for `from` or `to` values outside the representable time range instead of passing them on.
+- Stratum's own services (API, worker, anomaly runner, dashboard, NATS, ClickHouse, Qdrant, Ollama) carry the label `stratum.ignore=true`, so the collector never reads them. ClickHouse logs every insert, which would loop.
+
+### Security
+- Lite login: with `LOGAI_API_KEY` set, browsers use HTTP Basic auth (any user name, the key as password) and scripts send `X-API-Key`. Wrong keys from one address get `429` for a minute after 10 failures in a minute, but the right key always works. Keys shorter than 16 characters get a startup warning. Use HTTPS from outside your network.
+- Lite only answers to local host names (IP addresses, `localhost`, single-label names, `.local`, `.lan`, `.home`, `.home.arpa`, `.internal`, `.localdomain`) plus those in `STRATUM_ALLOWED_HOSTS`, which blocks DNS rebinding; a request with the right key skips the check. Cross-site API calls are refused.
+- The API key is compared in constant time.
+- The Lite image runs as uid 10001; its entrypoint only uses root to give `/data` to that user and join the Docker socket's group, then drops all capabilities and sets no-new-privileges.
+- Notifier requests and the collector's HTTP client never follow redirects, so tokens and keys only go to the configured address. The `logai` CLI does the same.
+- SQLite files are created readable by their owner only.
+- [SECURITY.md](SECURITY.md) explains Docker socket access, the socket proxy, Basic auth over HTTPS and the host name rule.
+
+### Not in this release
+- Email alerts ([#36](https://github.com/YEDASAVG/Stratum/issues/36)). The webhook can feed a tool that sends mail meanwhile.
+- Alerts do not include an AI explanation yet; ask in chat.
+
 ## [0.2.0] - 2026-12-16
 
 Local-first release: Ollama by default, prebuilt images for amd64 and arm64, and a dashboard that works from any machine.

@@ -1,0 +1,49 @@
+<?xml version="1.0"?>
+<Container version="2">
+  <Name>stratum-lite</Name>
+  <Repository>ghcr.io/yedasavg/stratum-lite:latest</Repository>
+  <Registry>https://github.com/YEDASAVG/Stratum/pkgs/container/stratum-lite</Registry>
+  <Network>bridge</Network>
+  <MyIP/>
+  <Shell>sh</Shell>
+  <Privileged>false</Privileged>
+  <Support>https://github.com/YEDASAVG/Stratum/issues</Support>
+  <Project>https://github.com/YEDASAVG/Stratum</Project>
+  <ReadMe>https://github.com/YEDASAVG/Stratum/blob/main/docs/unraid.md</ReadMe>
+  <Overview>Self-hosted log search and alerts in one container. Stratum Lite reads the logs of every container on this server, keeps them for 7 days, lets you search them by meaning, explains what broke using a local AI model through Ollama, and sends alerts to ntfy, Discord, Gotify, Slack or a webhook when errors spike.&#xD;
+&#xD;
+The dashboard and the API share one port. Data (logs, search index, the embedding model) lives in the appdata folder. The first start downloads a small embedding model (about 90 MB).&#xD;
+&#xD;
+The Docker socket mount lets Stratum read container logs. Stratum only sends read requests, but the socket gives full control of Docker even when mounted read-only. Leave it empty if you only send logs over HTTP.&#xD;
+&#xD;
+Chat needs Ollama with a model pulled (for example llama3.2:3b), in its own container or on another machine.</Overview>
+  <Category>Tools: Network:Management</Category>
+  <WebUI>http://[IP]:[PORT:3000]/</WebUI>
+  <TemplateURL>https://raw.githubusercontent.com/YEDASAVG/Stratum/main/unraid/stratum-lite.xml</TemplateURL>
+  <Icon>https://raw.githubusercontent.com/YEDASAVG/Stratum/main/docs/images/stratum-icon.png</Icon>
+  <ExtraParams>--add-host=host.docker.internal:host-gateway --stop-timeout=30</ExtraParams>
+  <PostArgs/>
+  <CPUset/>
+  <DateInstalled/>
+  <DonateText/>
+  <DonateLink/>
+  <Requires>For chat: Ollama (for example the Ollama container from Community Applications) with a model pulled.</Requires>
+  <Config Name="Web UI and API port" Target="3000" Default="3000" Mode="tcp" Description="Port for the dashboard and the API." Type="Port" Display="always" Required="true" Mask="false">3000</Config>
+  <Config Name="Data" Target="/data" Default="/mnt/user/appdata/stratum-lite" Mode="rw" Description="Logs, search index, alert state and the embedding model. Use a local disk or cache pool, not a network share." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/stratum-lite</Config>
+  <Config Name="Docker socket" Target="/var/run/docker.sock" Default="/var/run/docker.sock" Mode="ro" Description="Lets Stratum read container logs. Gives full control of Docker even when read-only; Stratum only reads. Clear this to turn the collector off." Type="Path" Display="always" Required="false" Mask="false">/var/run/docker.sock</Config>
+  <Config Name="Ollama URL" Target="OLLAMA_URL" Default="http://host.docker.internal:11434" Mode="" Description="Where Ollama runs. The default reaches an Ollama container that publishes port 11434 on this server. Otherwise use its address, for example http://192.168.1.50:11434." Type="Variable" Display="always" Required="false" Mask="false">http://host.docker.internal:11434</Config>
+  <Config Name="Ollama model" Target="OLLAMA_MODEL" Default="llama3.2:3b" Mode="" Description="Model for chat. Pull it in Ollama first, for example: docker exec -it ollama ollama pull llama3.2:3b" Type="Variable" Display="always" Required="false" Mask="false">llama3.2:3b</Config>
+  <Config Name="API key" Target="LOGAI_API_KEY" Default="" Mode="" Description="Optional. When set, the browser asks for a login (any user name, this key as the password) and scripts send it as X-API-Key. Use a long random key, for example from: openssl rand -hex 24. Use HTTPS (a reverse proxy) for access from outside your network." Type="Variable" Display="always" Required="false" Mask="true"/>
+  <Config Name="Allowed host names" Target="STRATUM_ALLOWED_HOSTS" Default="" Mode="" Description="Optional, comma separated. IP addresses, single-label names (tower) and .local or .lan names always work. Add any other name you open Stratum with, such as a reverse proxy or Tailscale name." Type="Variable" Display="always" Required="false" Mask="false"/>
+  <Config Name="Days of logs to keep" Target="STRATUM_RETENTION_DAYS" Default="7" Mode="" Description="Older logs are deleted every hour." Type="Variable" Display="advanced" Required="false" Mask="false">7</Config>
+  <Config Name="ntfy topic URL" Target="STRATUM_NTFY_URL" Default="" Mode="" Description="Optional. Alerts to ntfy, as a full topic URL such as https://ntfy.sh/your-hard-to-guess-topic. Anyone who knows the topic can read it." Type="Variable" Display="always" Required="false" Mask="true"/>
+  <Config Name="ntfy token" Target="STRATUM_NTFY_TOKEN" Default="" Mode="" Description="Optional. Access token for a protected ntfy topic." Type="Variable" Display="advanced" Required="false" Mask="true"/>
+  <Config Name="Discord webhook URL" Target="STRATUM_DISCORD_WEBHOOK_URL" Default="" Mode="" Description="Optional. Alerts to a Discord channel webhook." Type="Variable" Display="always" Required="false" Mask="true"/>
+  <Config Name="Gotify URL" Target="STRATUM_GOTIFY_URL" Default="" Mode="" Description="Optional. Gotify server address, for example https://gotify.example.com. Needs the Gotify token too." Type="Variable" Display="advanced" Required="false" Mask="false"/>
+  <Config Name="Gotify token" Target="STRATUM_GOTIFY_TOKEN" Default="" Mode="" Description="Optional. Gotify application token. Needs the Gotify URL too." Type="Variable" Display="advanced" Required="false" Mask="true"/>
+  <Config Name="Webhook URL" Target="STRATUM_WEBHOOK_URL" Default="" Mode="" Description="Optional. Alerts as a JSON POST to any URL (Home Assistant, n8n, your own script)." Type="Variable" Display="advanced" Required="false" Mask="true"/>
+  <Config Name="Webhook Authorization header" Target="STRATUM_WEBHOOK_AUTH_HEADER" Default="" Mode="" Description="Optional. Value of the Authorization header sent to the webhook, for example: Bearer my-secret" Type="Variable" Display="advanced" Required="false" Mask="true"/>
+  <Config Name="Slack webhook URL" Target="SLACK_WEBHOOK_URL" Default="" Mode="" Description="Optional. Alerts to a Slack incoming webhook." Type="Variable" Display="advanced" Required="false" Mask="true"/>
+  <Config Name="LLM provider" Target="LLM_PROVIDER" Default="ollama" Mode="" Description="ollama (local, default) or groq (cloud: your question and matching log lines are sent to Groq)." Type="Variable" Display="advanced" Required="false" Mask="false">ollama</Config>
+  <Config Name="Groq API key" Target="GROQ_API_KEY" Default="" Mode="" Description="Only with LLM provider groq. Free key at https://console.groq.com" Type="Variable" Display="advanced" Required="false" Mask="true"/>
+</Container>
