@@ -84,7 +84,7 @@ impl AnomalyDetector {
     pub async fn check_rule(
         &self,
         rule: &Rule,
-    ) -> Result<Vec<Anomaly>, Box<dyn std::error::Error>> {
+    ) -> Result<Vec<Anomaly>, Box<dyn std::error::Error + Send + Sync>> {
         // skip if disabled
         if !rule.enabled {
             return Ok(vec![]);
@@ -142,7 +142,7 @@ impl AnomalyDetector {
     async fn get_services(
         &self,
         patterns: &[String],
-    ) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    ) -> Result<Vec<String>, Box<dyn std::error::Error + Send + Sync>> {
         //if pattern is * then get all services otherwise filter by pattern
 
         let has_wildcard = patterns.iter().any(|p| p == "*");
@@ -164,7 +164,7 @@ impl AnomalyDetector {
         metric: Metric,
         sensitivity: Sensitivity,
         baseline_windows_minutes: u64,
-    ) -> Result<Option<Anomaly>, Box<dyn std::error::Error>> {
+    ) -> Result<Option<Anomaly>, Box<dyn std::error::Error + Send + Sync>> {
         // Get current value (last 5 minutes, matching the 5-minute baseline buckets)
         let current = self
             .get_metric(service, metric, STATISTICAL_WINDOW_MINUTES)
@@ -212,7 +212,7 @@ impl AnomalyDetector {
         operator: crate::config::Operator,
         value: f64,
         window_minutes: u64,
-    ) -> Result<Option<Anomaly>, Box<dyn std::error::Error>> {
+    ) -> Result<Option<Anomaly>, Box<dyn std::error::Error + Send + Sync>> {
         // get current value
         let current = self.get_metric(service, metric, window_minutes).await?;
 
@@ -246,7 +246,7 @@ impl AnomalyDetector {
         service: &str,
         metric: Metric,
         minutes: u64,
-    ) -> Result<f64, Box<dyn std::error::Error>> {
+    ) -> Result<f64, Box<dyn std::error::Error + Send + Sync>> {
         let since = minutes_ago(Utc::now(), minutes);
         let val = self
             .store
@@ -261,7 +261,7 @@ impl AnomalyDetector {
         service: &str,
         metric: Metric,
         minutes: u64,
-    ) -> Result<(f64, f64), Box<dyn std::error::Error>> {
+    ) -> Result<(f64, f64), Box<dyn std::error::Error + Send + Sync>> {
         let stats = self
             .store
             .bucket_stats(&BucketQuery {

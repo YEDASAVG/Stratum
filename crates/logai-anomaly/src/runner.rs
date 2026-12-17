@@ -438,12 +438,15 @@ impl AnomalyRunner {
         results
     }
 
-    pub async fn run(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+    pub async fn run(&mut self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         self.run_until(std::future::pending()).await
     }
 
     /// Run the periodic check loop until `shutdown` resolves.
-    pub async fn run_until<F>(&mut self, shutdown: F) -> Result<(), Box<dyn std::error::Error>>
+    pub async fn run_until<F>(
+        &mut self,
+        shutdown: F,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
     where
         F: Future<Output = ()>,
     {

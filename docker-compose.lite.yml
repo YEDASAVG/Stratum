@@ -1,0 +1,112 @@
+# Stratum Lite: one container with the dashboard, the API, ingest, anomaly
+# alerts and the Docker log collector, storing everything in SQLite.
+#
+# Run: docker compose -f docker-compose.lite.yml up -d
+# (setup.sh writes COMPOSE_FILE=docker-compose.lite.yml to .env, so plain
+#  `docker compose up -d` works too.) Then open http://localhost:3000.
+#
+# The image comes from GHCR (linux/amd64 and linux/arm64). Set
+# STRATUM_VERSION in .env to pin a release. To build it from source:
+#   docker compose -f docker-compose.lite.yml -f docker-compose.lite.build.yml up -d --build
+# To read Docker through a socket proxy instead of the raw socket, add
+#   -f docker-compose.lite-proxy.yml
+
+services:
+  stratum:
+    image: ghcr.io/yedasavg/stratum-lite:${STRATUM_VERSION:-latest}
+    ports:
+      - "3000:3000"
+    volumes:
+      # Logs, vectors, collector checkpoints and the embedding model.
+      - stratum_data:/data
+      # Lets Stratum read container logs. The collector only sends GET
+      # requests, but ":ro" does not limit the Docker API: anything that can
+      # talk to the socket can control Docker. For real read-only access use
+      # docker-compose.lite-proxy.yml.
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      # Empty means Ollama. Set LLM_PROVIDER=groq (and GROQ_API_KEY) for the
+      # optional Groq cloud API.
+      - LLM_PROVIDER=${LLM_PROVIDER:-}
+      # Ollama on the host by default. The bundled container uses
+      # http://ollama:11434 instead.
+      - OLLAMA_URL=${OLLAMA_URL:-http://host.docker.internal:11434}
+      - OLLAMA_MODEL=${OLLAMA_MODEL:-llama3.2:3b}
+      - OLLAMA_NUM_CTX=${OLLAMA_NUM_CTX:-8192}
+      - OLLAMA_TIMEOUT_SECS=${OLLAMA_TIMEOUT_SECS:-240}
+      - OLLAMA_KEEP_ALIVE=${OLLAMA_KEEP_ALIVE:-30m}
+      - GROQ_API_KEY=${GROQ_API_KEY:-}
+      - GROQ_MODEL=${GROQ_MODEL:-openai/gpt-oss-20b}
+      - LOGAI_MAX_CONTEXT_LOGS=${LOGAI_MAX_CONTEXT_LOGS:-25}
+      - TYPESAFE_API_KEY=${TYPESAFE_API_KEY:-}
+      - JEV_MODEL=${JEV_MODEL:-jev-latest}
+      # Set a key to require a login: browsers ask once (any user name, the
+      # key as password); scripts send it as X-API-Key.
+      - LOGAI_API_KEY=${LOGAI_API_KEY:-}
+      # Host names you open Stratum with (blocks DNS rebinding). Falls back
+      # to DASHBOARD_ALLOWED_HOSTS.
+      - STRATUM_ALLOWED_HOSTS=${STRATUM_ALLOWED_HOSTS:-}
+      - DASHBOARD_ALLOWED_HOSTS=${DASHBOARD_ALLOWED_HOSTS:-}
+      - STRATUM_RETENTION_DAYS=${STRATUM_RETENTION_DAYS:-7}
+      - STRATUM_VECTOR_MAX=${STRATUM_VECTOR_MAX:-}
+      - STRATUM_STORE_RAW=${STRATUM_STORE_RAW:-}
+      - STRATUM_EMBED_DEDUP=${STRATUM_EMBED_DEDUP:-}
+      - STRATUM_QUEUE_CAPACITY=${STRATUM_QUEUE_CAPACITY:-}
+      # Docker collector: auto (on when the socket is mounted), on or off.
+      - STRATUM_COLLECT=${STRATUM_COLLECT:-auto}
+      - STRATUM_COLLECT_MODE=${STRATUM_COLLECT_MODE:-}
+      - STRATUM_COLLECT_BACKFILL=${STRATUM_COLLECT_BACKFILL:-}
+      - STRATUM_COLLECT_RATE=${STRATUM_COLLECT_RATE:-}
+      - STRATUM_COLLECT_BURST=${STRATUM_COLLECT_BURST:-}
+      # Container id never to collect, in addition to the detected own id.
+      - STRATUM_SELF_CONTAINER=${STRATUM_SELF_CONTAINER:-}
+      # Listen address inside the container; empty means 0.0.0.0. Keep it
+      # empty with the port mapping above (127.0.0.1 here would make the
+      # published port unreachable); to limit access, change the mapping
+      # to "127.0.0.1:3000:3000" instead.
+      - STRATUM_BIND=${STRATUM_BIND:-}
+      # Alerts. Each one replaces the notifiers of its type in the rules file.
+      - SLACK_WEBHOOK_URL=${SLACK_WEBHOOK_URL:-}
+      - STRATUM_NTFY_URL=${STRATUM_NTFY_URL:-}
+      - STRATUM_NTFY_TOKEN=${STRATUM_NTFY_TOKEN:-}
+      - STRATUM_DISCORD_WEBHOOK_URL=${STRATUM_DISCORD_WEBHOOK_URL:-}
+      - STRATUM_GOTIFY_URL=${STRATUM_GOTIFY_URL:-}
+      - STRATUM_GOTIFY_TOKEN=${STRATUM_GOTIFY_TOKEN:-}
+      - STRATUM_WEBHOOK_URL=${STRATUM_WEBHOOK_URL:-}
+      - STRATUM_WEBHOOK_AUTH_HEADER=${STRATUM_WEBHOOK_AUTH_HEADER:-}
+      - RUST_LOG=${RUST_LOG:-info}
+    labels:
+      # Stratum never reads its own logs.
+      - "stratum.ignore=true"
+    # Shutdown stores everything still queued; allow more than Docker's 10 s.
+    stop_grace_period: 30s
+    restart: unless-stopped
+
+  # Bundled local LLM (optional), the same as in docker-compose.yml. Only
+  # starts with the "ollama" profile (COMPOSE_PROFILES=ollama in .env).
+  # Then set OLLAMA_URL=http://ollama:11434 and pull the model once:
+  #   docker compose exec ollama ollama pull llama3.2:3b
+  ollama:
+    image: ollama/ollama:${STRATUM_OLLAMA_IMAGE_TAG:-0.40.22}
+    profiles:
+      - ollama
+    ports:
+      - "127.0.0.1:${STRATUM_OLLAMA_HOST_PORT:-11435}:11434"
+    volumes:
+      - ollama_data:/root/.ollama
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    labels:
+      # The collector never reads Stratum's own services.
+      - "stratum.ignore=true"
+    restart: unless-stopped
+
+volumes:
+  stratum_data:
+  ollama_data:

@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_nats::Event;
+use logai_core::{WORKER_HEARTBEAT_EVERY, WORKER_HEARTBEAT_SUBJECT};
 use logai_embed::Embedder;
 use logai_pipeline::{
     CancellationToken, IngestConfig, IngestWorker, LogThrottle, cancel_on_shutdown_signal,
@@ -84,7 +85,18 @@ async fn main() -> Result<(), BoxError> {
         return Ok(());
     };
     let subscriber = nats.subscribe(INGEST_SUBJECT).await?;
+    // Make sure the server has the subscription before the first heartbeat
+    // tells the API that logs can flow.
+    nats.flush().await?;
     info!(subject = INGEST_SUBJECT, "Subscribed");
+    // While subscribed, tell the API we are here: it answers ingest with 503
+    // when it has not heard this for 10 s.
+    let heartbeat_stop = shutdown.child_token();
+    let heartbeat = tokio::spawn(heartbeat_loop(
+        nats.clone(),
+        WORKER_HEARTBEAT_EVERY,
+        heartbeat_stop.clone(),
+    ));
 
     let ingest = IngestConfig {
         dedup: config.dedup,
@@ -114,6 +126,8 @@ async fn main() -> Result<(), BoxError> {
     }
 
     let end = Feeder::new(tx, shutdown.clone()).run(subscriber).await;
+    heartbeat_stop.cancel();
+    let _ = heartbeat.await;
     worker_stop.cancel();
     let result = worker_task.await;
     // Flush anything the client still buffers (nothing is published here,
@@ -218,6 +232,23 @@ impl SlowConsumerLog {
                 dropped,
                 "NATS dropped messages: the worker fell behind (slow consumer)"
             );
+        }
+    }
+}
+
+/// Publishes a small heartbeat on [`WORKER_HEARTBEAT_SUBJECT`] every
+/// `every` until `stop` is cancelled. Failures are only logged: the client
+/// buffers while NATS is away and reconnects (resubscribing first).
+async fn heartbeat_loop(nats: async_nats::Client, every: Duration, stop: CancellationToken) {
+    let mut tick = tokio::time::interval(every);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            _ = stop.cancelled() => return,
+            _ = tick.tick() => {}
+        }
+        if let Err(e) = nats.publish(WORKER_HEARTBEAT_SUBJECT, "alive".into()).await {
+            warn!(error = %e, "Could not publish the worker heartbeat");
         }
     }
 }
@@ -334,6 +365,40 @@ mod tests {
         .await
         .unwrap();
         assert!(!ready);
+    }
+
+    /// Live NATS only (`STRATUM_TEST_NATS_URL`); skipped when unset.
+    #[tokio::test]
+    async fn heartbeats_flow_until_stopped() {
+        use futures::StreamExt;
+        let Some(url) = std::env::var("STRATUM_TEST_NATS_URL")
+            .ok()
+            .filter(|u| !u.is_empty())
+        else {
+            eprintln!("skipped (STRATUM_TEST_NATS_URL not set)");
+            return;
+        };
+        let watcher = async_nats::connect(&url).await.unwrap();
+        let mut beats = watcher.subscribe(WORKER_HEARTBEAT_SUBJECT).await.unwrap();
+        watcher.flush().await.unwrap();
+        let worker = async_nats::connect(&url).await.unwrap();
+        let stop = CancellationToken::new();
+        let task = tokio::spawn(heartbeat_loop(
+            worker,
+            Duration::from_millis(50),
+            stop.clone(),
+        ));
+        for _ in 0..3 {
+            tokio::time::timeout(Duration::from_secs(5), beats.next())
+                .await
+                .expect("no heartbeat")
+                .unwrap();
+        }
+        stop.cancel();
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     /// Live NATS only (`STRATUM_TEST_NATS_URL`); skipped when unset. The

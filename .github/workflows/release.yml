@@ -3,17 +3,19 @@ name: Release images
 # Builds and publishes the prebuilt Docker images to GHCR:
 #   ghcr.io/yedasavg/stratum            (API, worker, anomaly runner, CLI tools)
 #   ghcr.io/yedasavg/stratum-dashboard  (Next.js dashboard)
+#   ghcr.io/yedasavg/stratum-lite       (Stratum Lite: everything in one container)
 #
-# A vX.Y.Z tag builds both images for linux/amd64 and linux/arm64 on native
+# A vX.Y.Z tag builds all three images for linux/amd64 and linux/arm64 on native
 # runners, pushes each platform by digest, then joins them into one
 # multi-arch tag. Tags: X.Y.Z and X.Y, plus latest when this is the highest
 # final release. Pre-releases such as v0.2.0-rc.1 only get 0.2.0-rc.1.
 #
 # Before building, the check job makes sure the tag is a valid version and
-# that CI passed on the tagged commit. See RELEASING.md.
+# that CI (ci.yml) and the Docker image checks (docker.yml, with the Lite
+# smoke test) passed on the tagged commit. See RELEASING.md.
 #
 # Running it by hand (Actions > Release images > Run workflow) is a dry run:
-# it builds both images for both platforms and pushes nothing.
+# it builds all three images for both platforms and pushes nothing.
 
 on:
   push:
@@ -86,43 +88,56 @@ jobs:
           fi
           echo "Tagged commit ${SHA} is on main."
 
-      - name: Wait for CI to pass on the tagged commit
+      - name: Wait for CI and the Docker image checks to pass on the tagged commit
         if: github.event_name == 'push'
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           SHA: ${{ github.sha }}
         run: |
-          # Only ci.yml runs from a push to main for this exact commit count.
-          # A green pull request run is not enough. Waits up to 30 minutes
-          # while a run is still going, and retries failed API calls within
-          # the same limit.
-          for attempt in $(seq 1 60); do
-            if ! runs=$(gh api "repos/${REPO}/actions/workflows/ci.yml/runs?head_sha=${SHA}&event=push&branch=main&per_page=100"               --jq '[.workflow_runs[] | select(.event == "push" and .head_branch == "main") | {status, conclusion}]'); then
-              echo "GitHub API call failed (check ${attempt}/60), retrying in 30s..."
-              sleep 30
-              continue
-            fi
-            if jq -e 'any(.[]; .conclusion == "success")' <<< "$runs" > /dev/null; then
-              echo "CI passed on ${SHA}."
-              exit 0
-            fi
-            if jq -e 'any(.[]; .status != "completed")' <<< "$runs" > /dev/null; then
-              echo "CI is still running on ${SHA} (check ${attempt}/60), waiting 30s..."
-              sleep 30
-              continue
-            fi
-            # A tag pushed right after main may arrive before CI has started
-            if [ "$(jq 'length' <<< "$runs")" -eq 0 ] && [ "$attempt" -le 4 ]; then
-              echo "No CI run for ${SHA} yet (check ${attempt}/60), waiting 30s..."
-              sleep 30
-              continue
-            fi
-            echo "::error::No successful CI run from a push to main for ${SHA}. Tag a commit on main after CI is green, or re-run CI and then this workflow."
-            exit 1
-          done
-          echo "::error::No CI result for ${SHA} within 30 minutes. Re-run this workflow once CI on main is green."
-          exit 1
+          # ci.yml must have passed from a push to main for this exact commit.
+          # docker.yml (image builds and the Lite smoke test: health check,
+          # uid 10001, a log in and out) must have passed on main too, from
+          # a push or, when the commit touched no image files, from a run
+          # started by hand (Actions > Docker images > Run workflow on main).
+          # A green pull request run is not enough. Each wait lasts up to
+          # 30 minutes while a run is still going, and retries failed API
+          # calls within the same limit.
+          wait_for() {
+            local workflow="$1" events="$2" hint="$3"
+            local attempt runs
+            for attempt in $(seq 1 60); do
+              if ! runs=$(gh api "repos/${REPO}/actions/workflows/${workflow}/runs?head_sha=${SHA}&branch=main&per_page=100" \
+                --jq "[.workflow_runs[] | select((.event | IN(${events})) and .head_branch == \"main\") | {status, conclusion}]"); then
+                echo "GitHub API call failed (${workflow}, check ${attempt}/60), retrying in 30s..."
+                sleep 30
+                continue
+              fi
+              if jq -e 'any(.[]; .conclusion == "success")' <<< "$runs" > /dev/null; then
+                echo "${workflow} passed on ${SHA}."
+                return 0
+              fi
+              if jq -e 'any(.[]; .status != "completed")' <<< "$runs" > /dev/null; then
+                echo "${workflow} is still running on ${SHA} (check ${attempt}/60), waiting 30s..."
+                sleep 30
+                continue
+              fi
+              # A tag pushed right after main may arrive before the run has started
+              if [ "$(jq 'length' <<< "$runs")" -eq 0 ] && [ "$attempt" -le 4 ]; then
+                echo "No ${workflow} run for ${SHA} yet (check ${attempt}/60), waiting 30s..."
+                sleep 30
+                continue
+              fi
+              echo "::error::No successful ${workflow} run on main for ${SHA}. ${hint}"
+              return 1
+            done
+            echo "::error::No ${workflow} result for ${SHA} within 30 minutes. ${hint}"
+            return 1
+          }
+          wait_for ci.yml '"push"' \
+            "Tag a commit on main after CI is green, or re-run CI and then this workflow."
+          wait_for docker.yml '"push", "workflow_dispatch"' \
+            "Run Actions > Docker images > Run workflow on main (needed when the commit changed no image files), then re-run this workflow."
 
   build:
     name: Build ${{ matrix.image }} (${{ matrix.platform }})
@@ -136,21 +151,28 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        image: [stratum, stratum-dashboard]
+        image: [stratum, stratum-dashboard, stratum-lite]
         platform: [linux/amd64, linux/arm64]
         include:
           - image: stratum
             context: .
+            file: ./Dockerfile
             # max keeps the compiled Rust dependencies (builder stage)
             cache_mode: max
             description: "Stratum backend services and CLI tools"
           - image: stratum-dashboard
             context: ./dashboard
+            file: ./dashboard/Dockerfile
             # min keeps only the final image layers. The dashboard builds in
             # a minute or two, and this keeps the repo under its 10 GB cache
             # limit next to the Rust caches.
             cache_mode: min
             description: "Stratum web dashboard"
+          - image: stratum-lite
+            context: .
+            file: ./Dockerfile.lite
+            cache_mode: max
+            description: "Stratum Lite: one container for home labs"
           - platform: linux/amd64
             runner: ubuntu-latest
           - platform: linux/arm64
@@ -195,7 +217,10 @@ jobs:
         uses: docker/build-push-action@v7
         with:
           context: ${{ matrix.context }}
+          file: ${{ matrix.file }}
           platforms: ${{ matrix.platform }}
+          # `stratum version` prints the revision; the Lite build has no .git
+          build-args: ${{ matrix.image == 'stratum-lite' && format('STRATUM_GIT_REV={0}', github.sha) || '' }}
           labels: ${{ steps.meta.outputs.labels }}
           annotations: ${{ steps.meta.outputs.annotations }}
           tags: ${{ env.IMAGE_PREFIX }}/${{ matrix.image }}
@@ -220,8 +245,9 @@ jobs:
         if: github.event_name == 'push'
         uses: actions/upload-artifact@v7
         with:
-          # The "-linux-" part keeps "stratum" from matching
-          # "stratum-dashboard" artifacts in the merge job's pattern.
+          # The "-linux-" part keeps "stratum" from matching the
+          # "stratum-dashboard" and "stratum-lite" artifacts in the merge
+          # job's pattern.
           name: digests-${{ matrix.image }}-${{ env.PLATFORM_PAIR }}
           path: ${{ runner.temp }}/digests/*
           if-no-files-found: error
@@ -246,13 +272,15 @@ jobs:
             description: "Stratum backend services and CLI tools"
           - image: stratum-dashboard
             description: "Stratum web dashboard"
+          - image: stratum-lite
+            description: "Stratum Lite: one container for home labs"
     steps:
       - name: Download digests
         uses: actions/download-artifact@v8
         with:
           path: ${{ runner.temp }}/digests
           # Platform pairs always start with "linux-", so "stratum" never
-          # picks up the "stratum-dashboard" digests.
+          # picks up the "stratum-dashboard" or "stratum-lite" digests.
           pattern: digests-${{ matrix.image }}-linux-*
           merge-multiple: true
 

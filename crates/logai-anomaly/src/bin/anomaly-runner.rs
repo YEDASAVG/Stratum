@@ -112,7 +112,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let store = Arc::new(ClickHouseLogStore::new(&clickhouse_url, DEFAULT_DATABASE));
     let mut runner = AnomalyRunner::from_config(config, store);
-    runner.run_until(shutdown_signal()).await?;
+    runner
+        .run_until(shutdown_signal())
+        .await
+        .map_err(|e| e as Box<dyn std::error::Error>)?;
 
     info!("Anomaly runner shut down cleanly");
     Ok(())

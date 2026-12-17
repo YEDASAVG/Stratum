@@ -16,7 +16,7 @@ default = ["full"]
 # Full mode: the logai-api binary, NatsSink and the ClickHouse + Qdrant
 # stores. Stratum Lite uses the library with default-features = false, so
 # its binary does not link the Full clients.
-full = ["dep:async-nats", "dep:logai-store-full"]
+full = ["dep:async-nats", "dep:logai-store-full", "dep:futures-util"]
 
 [dependencies]
 logai-core = { path = "../logai-core" } # core type which we made
@@ -41,6 +41,7 @@ tracing-subscriber = "0.3"
 
 #NATS client (NatsSink, Full only)
 async-nats = { version = "0.46.0", optional = true }
+futures-util = { version = "0.3", optional = true }
 
 #ClickHouse and Qdrant stores (Full only)
 logai-store-full = { path = "../logai-store-full", optional = true }

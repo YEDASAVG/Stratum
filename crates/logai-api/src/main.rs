@@ -43,8 +43,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // connect to NATS
     info!("Connecting to NATS at {}...", redact_urls(&nats_url));
-    let sink = NatsSink::connect(&nats_url).await?;
-    info!("Connected to NATS!");
+    // The worker gate: ingest answers 503 until a worker heartbeat arrives
+    // (NATS drops logs published while no worker is subscribed).
+    let sink = NatsSink::connect(&nats_url)
+        .await?
+        .watch_worker_heartbeat()
+        .await?;
+    info!("Connected to NATS! Accepting logs once the ingest worker sends its heartbeat");
 
     // The stores connect on first use. The worker creates the table and the
     // collection (ensure_ready); the API never did.

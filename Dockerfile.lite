@@ -1,0 +1,119 @@
+# Stratum Lite image: one container with the API, the dashboard (static
+# files), the ingest worker, anomaly detection and the Docker log collector,
+# all in the `stratum` binary, on SQLite in /data.
+#
+# Build:  docker build -f Dockerfile.lite -t stratum-lite .
+#
+# BuildKit reads Dockerfile.lite.dockerignore (not .dockerignore), which
+# keeps dashboard/ in the context. The Rust stages copy only Cargo.toml,
+# Cargo.lock and crates/, so dashboard edits do not rebuild Rust and Rust
+# edits do not rebuild the dashboard.
+
+# Pinned toolchain, the same as Dockerfile. rusqlite 0.44 (Lite storage)
+# needs at least 1.89. Bump together with the cargo-chef version.
+ARG RUST_VERSION=1.100.1
+ARG CARGO_CHEF_VERSION=0.1.78
+
+# ============================================
+# Stage 1: Dashboard, static export
+# ============================================
+FROM node:22-alpine AS web
+WORKDIR /web
+RUN corepack enable && corepack prepare pnpm@10.8.1 --activate
+COPY dashboard/package.json dashboard/pnpm-lock.yaml dashboard/pnpm-workspace.yaml ./
+RUN pnpm install --frozen-lockfile
+COPY dashboard/ ./
+ENV NEXT_TELEMETRY_DISABLED=1
+RUN pnpm build:static
+
+# ============================================
+# Stage 2: Toolchain with cargo-chef
+# ============================================
+FROM lukemathwalker/cargo-chef:${CARGO_CHEF_VERSION}-rust-${RUST_VERSION}-trixie AS chef
+WORKDIR /app
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    pkg-config \
+    libssl-dev \
+    cmake \
+    clang \
+    && rm -rf /var/lib/apt/lists/*
+# Strip symbols from the release binary (about half its size). Set for the
+# cook step too, so the cached dependencies match the final build.
+ENV CARGO_PROFILE_RELEASE_STRIP=symbols
+
+# ============================================
+# Stage 3: Dependency recipe
+# ============================================
+FROM chef AS planner
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+RUN cargo chef prepare --recipe-path recipe.json
+
+# ============================================
+# Stage 4: Build `stratum` only
+# ============================================
+FROM chef AS builder
+# Optional cap on parallel compile jobs for machines with little memory:
+#   docker build --build-arg CARGO_BUILD_JOBS=4 ...
+# Unset means one job per CPU.
+ARG CARGO_BUILD_JOBS
+COPY --from=planner /app/recipe.json recipe.json
+RUN cargo chef cook --release --locked -p stratum --recipe-path recipe.json
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+# The build has no .git, so the release workflow passes the revision.
+ARG STRATUM_GIT_REV=
+ENV STRATUM_GIT_REV=${STRATUM_GIT_REV}
+RUN cargo build --release --locked -p stratum
+
+# ============================================
+# Stage 5: Runtime
+# ============================================
+FROM debian:trixie-slim AS runtime
+
+LABEL org.opencontainers.image.source="https://github.com/YEDASAVG/Stratum" \
+      org.opencontainers.image.description="Stratum Lite: one container for home labs" \
+      org.opencontainers.image.licenses="Apache-2.0"
+
+# libssl3t64: fastembed downloads the model over native TLS. The entrypoint
+# drops root with setpriv, which is part of util-linux in Debian slim.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    libssl3t64 \
+    && rm -rf /var/lib/apt/lists/*
+
+# Unprivileged user with the same fixed IDs as the Full image.
+RUN groupadd --gid 10001 stratum \
+    && useradd --uid 10001 --gid stratum --home-dir /app --no-create-home --shell /usr/sbin/nologin stratum \
+    && mkdir -p /data && chown stratum:stratum /data
+
+WORKDIR /app
+# Binary, dashboard and config are owned by root: the app user can read
+# them, not change them. /data is the only place Stratum writes.
+COPY --from=builder /app/target/release/stratum /app/stratum
+COPY --from=web /web/out /app/web
+COPY config/ /app/config/
+COPY docker/lite-entrypoint.sh /app/lite-entrypoint.sh
+
+# MALLOC_ARENA_MAX: glibc otherwise keeps a 64 MB memory arena per busy
+# thread; two are plenty for one process and keep its memory use flat.
+ENV STRATUM_DATA_DIR=/data \
+    STRATUM_WEB_DIR=/app/web \
+    FASTEMBED_CACHE_DIR=/data/models \
+    PORT=3000 \
+    RUST_LOG=info \
+    MALLOC_ARENA_MAX=2
+
+# Logs, vectors, collector checkpoints and the embedding model (downloaded
+# on first start, about 90 MB) all live here.
+VOLUME /data
+EXPOSE 3000
+
+HEALTHCHECK --interval=15s --timeout=5s --start-period=30s --retries=3 \
+    CMD ["/app/stratum", "healthcheck"]
+
+# Started as root (the default), the entrypoint gives /data to the app user,
+# joins the Docker socket's group and then runs as uid 10001. Started with
+# `user:` set, it runs the binary directly.
+ENTRYPOINT ["/app/lite-entrypoint.sh"]
+CMD ["serve"]

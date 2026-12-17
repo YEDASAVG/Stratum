@@ -26,6 +26,9 @@ Thumbs.db
 # Embedding model cache (fastembed downloads ~90MB models here)
 .fastembed_cache/
 
+# Stratum Lite data directory when the binary runs outside Docker
+stratum-data/
+
 *.tar.gz
 
 # Local compose overrides (machine-specific port remaps, etc.)

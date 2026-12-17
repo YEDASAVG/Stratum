@@ -1,7 +1,8 @@
 name: Docker images
 
-# Checks that both images still build (nothing is pushed) when a change
-# touches the Dockerfiles, Rust code, dashboard or Compose files.
+# Checks that the three images still build (nothing is pushed) when a change
+# touches the Dockerfiles, Rust code, dashboard or Compose files, and smoke
+# tests the Lite image (it must start, take a log and return it).
 #
 # Pull requests build linux/amd64 only, to keep CI quick. Pushes to main build
 # linux/amd64 and linux/arm64 and save the build cache for both. Pull requests
@@ -15,6 +16,9 @@ on:
     paths:
       - "Dockerfile"
       - ".dockerignore"
+      - "Dockerfile.lite"
+      - "Dockerfile.lite.dockerignore"
+      - "docker/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - "crates/**"
@@ -26,6 +30,9 @@ on:
     paths:
       - "Dockerfile"
       - ".dockerignore"
+      - "Dockerfile.lite"
+      - "Dockerfile.lite.dockerignore"
+      - "docker/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - "crates/**"
@@ -33,6 +40,9 @@ on:
       - "dashboard/**"
       - "docker-compose*.yml"
       - ".github/workflows/docker.yml"
+  # release.yml needs a green run of this workflow on the tagged commit. When
+  # that commit changed no image files, start one by hand on main.
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -54,6 +64,15 @@ jobs:
         run: docker compose -f docker-compose.yml config -q
       - name: Validate with the build-from-source override
         run: docker compose -f docker-compose.yml -f docker-compose.build.yml config -q
+      - name: Validate the collector profile
+        run: docker compose -f docker-compose.yml -f docker-compose.build.yml --profile collector config -q
+      - name: Validate docker-compose.lite.yml
+        run: docker compose -f docker-compose.lite.yml config -q
+      - name: Validate Lite with the build and socket-proxy overrides
+        run: |
+          docker compose -f docker-compose.lite.yml -f docker-compose.lite.build.yml config -q
+          docker compose -f docker-compose.lite.yml -f docker-compose.lite-proxy.yml config -q
+          docker compose -f docker-compose.lite.yml -f docker-compose.lite-proxy.yml -f docker-compose.lite.build.yml config -q
 
   build:
     name: Build ${{ matrix.image }} (${{ matrix.platform }})
@@ -62,23 +81,32 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        image: [stratum, stratum-dashboard]
+        image: [stratum, stratum-dashboard, stratum-lite]
         # arm64 only on main, where it fills the cache release builds read
         platform: ${{ fromJSON(github.event_name == 'push' && '["linux/amd64","linux/arm64"]' || '["linux/amd64"]') }}
         include:
           - image: stratum
             context: .
+            file: ./Dockerfile
             # max keeps the compiled Rust dependencies (builder stage)
             cache_mode: max
           - image: stratum-dashboard
             context: ./dashboard
+            file: ./dashboard/Dockerfile
             # min keeps only the final image layers. The dashboard builds in
             # a minute or two, and this keeps the repo under its 10 GB cache
             # limit next to the Rust caches.
             cache_mode: min
+          - image: stratum-lite
+            context: .
+            file: ./Dockerfile.lite
+            # max: the Rust dependencies of `stratum` (its own builder stage)
+            cache_mode: max
     env:
       # Cache scope suffix, the same as release.yml uses
       PAIR: ${{ matrix.platform == 'linux/arm64' && 'linux-arm64' || 'linux-amd64' }}
+      # The Lite image on amd64 is loaded into Docker and smoke tested
+      SMOKE: ${{ matrix.image == 'stratum-lite' && matrix.platform == 'linux/amd64' }}
     steps:
       - uses: actions/checkout@v6
 
@@ -88,9 +116,84 @@ jobs:
         uses: docker/build-push-action@v7
         with:
           context: ${{ matrix.context }}
+          file: ${{ matrix.file }}
           platforms: ${{ matrix.platform }}
           tags: ghcr.io/yedasavg/${{ matrix.image }}:ci
-          outputs: type=cacheonly
+          outputs: ${{ env.SMOKE == 'true' && 'type=docker' || 'type=cacheonly' }}
           # Same scope names as release.yml, so tag builds reuse this cache
           cache-from: type=gha,scope=${{ matrix.image }}-${{ env.PAIR }}
           cache-to: ${{ github.event_name == 'push' && format('type=gha,mode={0},scope={1}-{2}', matrix.cache_mode, matrix.image, env.PAIR) || '' }}
+
+      - name: Smoke test the Lite image
+        if: env.SMOKE == 'true'
+        env:
+          IMAGE: ghcr.io/yedasavg/stratum-lite:ci
+        run: |
+          set -euo pipefail
+          # Unpacked size of the image's file system, the same on every
+          # Docker storage driver. The design target is under 160 MB.
+          size_mb=$(docker run --rm --entrypoint du "$IMAGE" -sxm / | cut -f1)
+          echo "Uncompressed image size: ${size_mb} MB"
+          if [ "$size_mb" -gt 200 ]; then
+            echo "::error::The Lite image is ${size_mb} MB, above the 200 MB limit."
+            exit 1
+          fi
+
+          # No Docker socket: the collector stays off; the model downloads in
+          # the background and is not needed to store and read logs.
+          docker run -d --name stratum-smoke -p 127.0.0.1:3000:3000 "$IMAGE"
+          trap 'docker logs stratum-smoke 2>&1 | tail -n 100; docker rm -f stratum-smoke > /dev/null' EXIT
+          for i in $(seq 1 60); do
+            if [ "$(curl -fsS http://127.0.0.1:3000/health 2> /dev/null)" = "ok" ]; then
+              echo "/health ok after ${i} s"
+              break
+            fi
+            if [ "$i" -eq 60 ]; then
+              echo "::error::/health did not answer ok within 60 s"
+              exit 1
+            fi
+            sleep 1
+          done
+
+          # The image's own HEALTHCHECK (stratum healthcheck, every 15 s)
+          # must report healthy.
+          for i in $(seq 1 45); do
+            health=$(docker inspect --format '{{.State.Health.Status}}' stratum-smoke)
+            if [ "$health" = "healthy" ]; then
+              echo "Health status healthy after ${i} s"
+              break
+            fi
+            if [ "$health" = "unhealthy" ] || [ "$i" -eq 45 ]; then
+              echo "::error::Health status is '${health}' after ${i} s, want healthy within 45 s"
+              exit 1
+            fi
+            sleep 1
+          done
+
+          # The entrypoint drops root: the main process runs as uid 10001.
+          uids=$(docker exec stratum-smoke awk '/^Uid:/ {print $2, $3, $4, $5}' /proc/1/status)
+          echo "Main process uids (real, effective, saved, fs): ${uids}"
+          if [ "$uids" != "10001 10001 10001 10001" ]; then
+            echo "::error::The main process runs with uids '${uids}', want 10001"
+            exit 1
+          fi
+
+          marker="smoke-$(date +%s)-$RANDOM"
+          curl -fsS -X POST http://127.0.0.1:3000/api/logs/batch \
+            -H 'Content-Type: application/json' \
+            -d "[{\"message\":\"ci ${marker}\",\"service\":\"smoke\",\"level\":\"error\"}]"
+          echo
+          for i in $(seq 1 20); do
+            recent=$(curl -fsS "http://127.0.0.1:3000/api/logs/recent?service=smoke&limit=10" || true)
+            if grep -q "$marker" <<< "$recent"; then
+              echo "Log read back after ${i} tries"
+              curl -fsS http://127.0.0.1:3000/api/status
+              echo
+              page=$(curl -fsS http://127.0.0.1:3000/)
+              grep -qi "<html" <<< "$page" || { echo "::error::The dashboard is not served at /"; exit 1; }
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "::error::The log sent to /api/logs/batch was not returned by /api/logs/recent"
+          exit 1
