@@ -37,6 +37,7 @@ sample-data/
 
 # Cache
 .fastembed_cache/
+stratum-data/
 __pycache__/
 *.pyc
 

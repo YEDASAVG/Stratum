@@ -2,6 +2,17 @@
 
 use crate::LogEntry;
 use async_trait::async_trait;
+use std::time::Duration;
+
+/// NATS subject the Full ingest worker publishes a small heartbeat on while
+/// it is subscribed to `logs.ingest`. The Full API answers ingest with 503
+/// when it has heard none for [`WORKER_HEARTBEAT_TIMEOUT`], because NATS
+/// drops messages published while nobody is subscribed.
+pub const WORKER_HEARTBEAT_SUBJECT: &str = "stratum.worker.heartbeat";
+/// How often the worker sends its heartbeat.
+pub const WORKER_HEARTBEAT_EVERY: Duration = Duration::from_secs(3);
+/// How long the API accepts logs after the last heartbeat.
+pub const WORKER_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Why a sink could not take a batch.
 #[derive(Debug, thiserror::Error)]

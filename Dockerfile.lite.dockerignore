@@ -1,0 +1,53 @@
+# Build context for Dockerfile.lite. BuildKit reads this file instead of
+# .dockerignore. Like .dockerignore, but the dashboard sources stay in (the
+# image builds the static dashboard), without their build output.
+
+# Build artifacts
+target/
+**/target/
+.git/
+.gitignore
+
+# Not needed inside the image
+.github/
+.claude/
+*.sh
+!docker/lite-entrypoint.sh
+docker-compose*.yml
+Dockerfile
+Dockerfile.lite
+
+# Dashboard build output and dependencies (rebuilt inside the image)
+dashboard/node_modules/
+dashboard/.next/
+dashboard/out/
+dashboard/Dockerfile
+dashboard/.env
+dashboard/.env.*
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Environment files (passed via docker-compose)
+.env
+.env.*
+
+# Documentation
+*.md
+LICENSE
+
+# Benchmarks and sample data
+benches/
+sample-data/
+
+# Cache
+.fastembed_cache/
+stratum-data/
+__pycache__/
+*.pyc
+
+# Logs
+*.log

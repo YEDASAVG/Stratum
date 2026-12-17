@@ -7,9 +7,9 @@
 # Dependencies are compiled in their own layer with cargo-chef, so changing
 # code under crates/ only rebuilds the workspace crates, not all of crates.io.
 
-# Pinned toolchain. Keep it at or above 1.85, which edition 2024 crates
-# (logai-api, logai-worker, logai-anomaly) need. Bump together with the
-# cargo-chef version.
+# Pinned toolchain. Keep it at or above 1.89: rusqlite 0.44 (Lite storage,
+# logai-store-lite) needs it, and edition 2024 crates need 1.85. Bump
+# together with the cargo-chef version.
 ARG RUST_VERSION=1.100.1
 ARG CARGO_CHEF_VERSION=0.1.78
 
@@ -41,6 +41,11 @@ RUN cargo chef prepare --recipe-path recipe.json
 # Stage 3: Build
 # ============================================
 FROM chef AS builder
+
+# Optional cap on parallel compile jobs for machines with little memory:
+#   docker build --build-arg CARGO_BUILD_JOBS=4 ...
+# Unset means one job per CPU.
+ARG CARGO_BUILD_JOBS
 
 # Compile dependencies only (cached layer)
 COPY --from=planner /app/recipe.json recipe.json

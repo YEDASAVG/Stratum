@@ -1,0 +1,42 @@
+# Optional override for docker-compose.lite.yml: Stratum reads Docker through
+# a socket proxy that only allows the read-only calls the collector needs,
+# instead of mounting the Docker socket (which gives full control of Docker).
+#
+#   docker compose -f docker-compose.lite.yml -f docker-compose.lite-proxy.yml up -d
+#
+# Or in .env: COMPOSE_FILE=docker-compose.lite.yml:docker-compose.lite-proxy.yml
+# Needs Docker Compose 2.24 or newer (for !override).
+
+services:
+  stratum:
+    # Replaces the volume list of docker-compose.lite.yml: no socket mount.
+    volumes: !override
+      - stratum_data:/data
+    environment:
+      - DOCKER_HOST=tcp://socket-proxy:2375
+      # "on", not "auto": auto checks the proxy once at startup and turns
+      # the collector off if it is not ready within 2 s (after a reboot both
+      # containers start together). "on" keeps retrying until it answers.
+      - STRATUM_COLLECT=on
+    depends_on:
+      - socket-proxy
+
+  socket-proxy:
+    image: lscr.io/linuxserver/socket-proxy:3.4.9-r0-ls109
+    environment:
+      # Only what the collector calls: /version, /_ping, /containers/json,
+      # /containers/{id}/json, /containers/{id}/logs and /events. GET only.
+      - CONTAINERS=1
+      - ALLOW_LOGS=1
+      - EVENTS=1
+      - VERSION=1
+      - PING=1
+      - POST=0
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    labels:
+      - "stratum.ignore=true"
+    read_only: true
+    tmpfs:
+      - /run
+    restart: unless-stopped

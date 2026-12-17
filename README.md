@@ -71,6 +71,7 @@ LLM_PROVIDER=ollama ./setup.sh                        # 1) Ollama on this machin
 LLM_PROVIDER=ollama OLLAMA_MODE=bundled ./setup.sh    # 2) Ollama in Docker
 GROQ_API_KEY=gsk_... ./setup.sh                       # 3) Groq cloud
 STRATUM_BUILD_FROM_SOURCE=1 ./setup.sh                # always build the images locally
+STRATUM_SETUP=full ./setup.sh                         # Full instead of Lite (STRATUM_SETUP=lite is the default)
 ```
 
 `OLLAMA_MODEL=llama3.1:8b` picks another model. `setup.sh` only asks when there is no `.env` yet: delete `.env` to choose again.

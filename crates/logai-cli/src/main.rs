@@ -155,14 +155,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         eprintln!("{}", "Verbose mode enabled".dimmed());
     }
 
-    // Build client with optional API key header
-    let mut headers = reqwest::header::HeaderMap::new();
-    if let Some(ref key) = cli.api_key {
-        headers.insert("X-API-Key", reqwest::header::HeaderValue::from_str(key)?);
-    }
-    let client = reqwest::Client::builder()
-        .default_headers(headers)
-        .build()?;
+    let client = build_client(cli.api_key.as_deref())?;
 
     match cli.command {
         Commands::Ask { question } => {
@@ -325,6 +318,52 @@ async fn search_logs(
     Ok(())
 }
 
+/// The HTTP client for every command: sends `X-API-Key` when a key is
+/// given, and never follows redirects, so the key is only ever sent to
+/// `--api-url` and not to a host a redirect names.
+fn build_client(api_key: Option<&str>) -> Result<reqwest::Client, Box<dyn std::error::Error>> {
+    let mut headers = reqwest::header::HeaderMap::new();
+    if let Some(key) = api_key {
+        let mut value = reqwest::header::HeaderValue::from_str(key)?;
+        value.set_sensitive(true);
+        headers.insert("X-API-Key", value);
+    }
+    Ok(reqwest::Client::builder()
+        .default_headers(headers)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?)
+}
+
+/// Why `/api/stats` gave no mode.
+#[derive(Debug, PartialEq)]
+enum ModeError {
+    /// 401 or 403: the API wants a (different) key.
+    Auth(reqwest::StatusCode),
+    Other(String),
+}
+
+/// Which runtime answers at `api_url`, from `/api/stats`. `Ok(None)` when
+/// the API does not say (v0.2.0 APIs have no `mode`).
+async fn api_mode(client: &reqwest::Client, api_url: &str) -> Result<Option<String>, ModeError> {
+    let resp = client
+        .get(format!("{}/api/stats", api_url))
+        .send()
+        .await
+        .map_err(|e| ModeError::Other(e.to_string()))?;
+    let status = resp.status();
+    if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+        return Err(ModeError::Auth(status));
+    }
+    if !status.is_success() {
+        return Err(ModeError::Other(format!("HTTP {status}")));
+    }
+    let stats: StatsResponse = resp
+        .json()
+        .await
+        .map_err(|e| ModeError::Other(e.to_string()))?;
+    Ok(stats.mode)
+}
+
 async fn check_status(
     client: &reqwest::Client,
     api_url: &str,
@@ -336,20 +375,41 @@ async fn check_status(
     print!("  API Server ({})... ", api_url);
     io::stdout().flush()?;
 
-    match client
-        .get(format!("{}/api/search?q=test", api_url))
-        .send()
-        .await
-    {
+    let mode = match client.get(format!("{}/health", api_url)).send().await {
         Ok(resp) if resp.status().is_success() => {
             println!("{}", "✓ Running".green());
+            match api_mode(client, api_url).await {
+                Ok(mode) => mode,
+                Err(ModeError::Auth(status)) => {
+                    // The API runs but refuses us: probing ClickHouse, Qdrant
+                    // and NATS would only add confusing lines.
+                    println!(
+                        "  {} wrong or missing API key ({}): set LOGAI_API_KEY or pass --api-key",
+                        "✗".red(),
+                        status
+                    );
+                    println!();
+                    return Ok(());
+                }
+                Err(ModeError::Other(e)) => {
+                    println!("  {} /api/stats: {}", "!".yellow(), e);
+                    None
+                }
+            }
         }
         Ok(resp) => {
             println!("{} ({})", "✗ Error".red(), resp.status());
+            None
         }
         Err(e) => {
             println!("{} ({})", "✗ Down".red(), e);
+            None
         }
+    };
+
+    // Lite runs everything in one process: no Qdrant, ClickHouse or NATS.
+    if mode.as_deref() == Some("lite") {
+        return show_lite_status(client, api_url).await;
     }
 
     // Check Qdrant
@@ -393,6 +453,159 @@ async fn check_status(
 
     println!();
     Ok(())
+}
+
+/// `/api/status` of `stratum serve` (Lite).
+#[derive(Deserialize)]
+struct LiteStatus {
+    version: String,
+    uptime_secs: u64,
+    embedding: LiteEmbedding,
+    queue: LiteQueue,
+    ingest: LiteIngest,
+    collector: LiteCollector,
+    /// Missing in builds before the anomaly runner was watched.
+    #[serde(default)]
+    anomaly: Option<LiteAnomaly>,
+    storage: LiteStorage,
+}
+
+#[derive(Deserialize)]
+struct LiteAnomaly {
+    state: String,
+    error: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct LiteEmbedding {
+    state: String,
+    error: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct LiteQueue {
+    capacity: u64,
+    depth: u64,
+}
+
+#[derive(Deserialize)]
+struct LiteIngest {
+    received: u64,
+    stored: u64,
+    store_errors: u64,
+    embedded: u64,
+    embed_dropped: u64,
+}
+
+#[derive(Deserialize)]
+struct LiteCollector {
+    state: String,
+    containers: u64,
+    lines_sent: u64,
+    last_error: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct LiteStorage {
+    db_bytes: u64,
+    retention_days: u64,
+    vectors: u64,
+    vector_cap: u64,
+}
+
+async fn show_lite_status(
+    client: &reqwest::Client,
+    api_url: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let resp = client.get(format!("{}/api/status", api_url)).send().await?;
+    if !resp.status().is_success() {
+        println!("  {} /api/status: HTTP {}", "✗".red(), resp.status());
+        println!();
+        return Ok(());
+    }
+    let s: LiteStatus = resp.json().await?;
+    let ok = |good: bool, text: &str| {
+        if good {
+            text.green()
+        } else {
+            text.yellow()
+        }
+    };
+    println!(
+        "  {} Stratum Lite {} (up {})",
+        "Mode:".dimmed(),
+        s.version,
+        format_uptime(s.uptime_secs)
+    );
+    print!(
+        "  {} {}",
+        "Embedding model:".dimmed(),
+        ok(s.embedding.state == "ready", &s.embedding.state)
+    );
+    match s.embedding.error {
+        Some(e) => println!(" ({})", e.red()),
+        None => println!(),
+    }
+    println!(
+        "  {} {} / {}",
+        "Ingest queue:".dimmed(),
+        s.queue.depth,
+        s.queue.capacity
+    );
+    println!(
+        "  {} {} received, {} stored, {} store errors, {} embedded, {} without vector",
+        "Ingest:".dimmed(),
+        s.ingest.received,
+        s.ingest.stored,
+        s.ingest.store_errors,
+        s.ingest.embedded,
+        s.ingest.embed_dropped
+    );
+    print!(
+        "  {} {}",
+        "Docker collector:".dimmed(),
+        ok(s.collector.state == "running", &s.collector.state)
+    );
+    if s.collector.state != "off" {
+        print!(
+            ", {} containers, {} lines sent",
+            s.collector.containers, s.collector.lines_sent
+        );
+    }
+    match s.collector.last_error {
+        Some(e) => println!(" ({})", e.red()),
+        None => println!(),
+    }
+    if let Some(a) = s.anomaly {
+        print!(
+            "  {} {}",
+            "Anomaly runner:".dimmed(),
+            ok(a.state == "running", &a.state)
+        );
+        match a.error {
+            Some(e) => println!(" ({})", e.red()),
+            None => println!(),
+        }
+    }
+    println!(
+        "  {} {:.1} MB, {} vectors (cap {}), retention {} days",
+        "Storage:".dimmed(),
+        s.storage.db_bytes as f64 / (1024.0 * 1024.0),
+        s.storage.vectors,
+        s.storage.vector_cap,
+        s.storage.retention_days
+    );
+    println!();
+    Ok(())
+}
+
+fn format_uptime(secs: u64) -> String {
+    match secs {
+        s if s < 60 => format!("{s}s"),
+        s if s < 3600 => format!("{}m", s / 60),
+        s if s < 86_400 => format!("{}h {}m", s / 3600, (s % 3600) / 60),
+        s => format!("{}d {}h", s / 86_400, (s % 86_400) / 3600),
+    }
 }
 
 async fn ingest_file(
@@ -612,6 +825,13 @@ struct StatsResponse {
     services_count: u64,
     embeddings_count: u64,
     storage_mb: f64,
+    /// "full" or "lite"; missing on v0.2.0 APIs.
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    log_backend: Option<String>,
+    #[serde(default)]
+    vector_backend: Option<String>,
 }
 
 async fn show_stats(
@@ -626,6 +846,15 @@ async fn show_stats(
     match client.get(&url).send().await {
         Ok(resp) if resp.status().is_success() => {
             let stats: StatsResponse = resp.json().await?;
+            if let Some(mode) = &stats.mode {
+                println!(
+                    "  {} {} ({} + {})",
+                    "Mode:".dimmed(),
+                    mode.cyan(),
+                    stats.log_backend.as_deref().unwrap_or("?"),
+                    stats.vector_backend.as_deref().unwrap_or("?")
+                );
+            }
             println!(
                 "  {} {}",
                 "Total Logs:".dimmed(),
@@ -653,8 +882,14 @@ async fn show_stats(
             );
             println!("  {} {:.2} MB", "Storage:".dimmed(), stats.storage_mb);
         }
-        _ => {
-            // Fallback: Query ClickHouse directly
+        Ok(resp) => {
+            // The API answered but refused (for example a wrong API key).
+            // Lite has no ClickHouse to fall back to, so say what happened.
+            println!("  {} /api/stats: HTTP {}", "✗".red(), resp.status());
+        }
+        Err(_) => {
+            // Fallback when the API is down (Full only: Lite runs the API,
+            // so there is nothing else to ask). Query ClickHouse directly.
             println!("  {} (querying directly...)", "API unavailable".yellow());
 
             // Get basic counts from ClickHouse
@@ -1352,5 +1587,91 @@ fn print_wrapped(text: &str, width: usize) {
                 println!("  {}", current_line);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    /// A one-request-per-connection HTTP server: `answer(request text)`
+    /// gives the whole response. Returns its base URL and every request.
+    async fn fake_server(
+        answer: fn(&str) -> String,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                log.lock().unwrap().push(req.clone());
+                let _ = sock.write_all(answer(&req).as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        (base, seen)
+    }
+
+    fn reply(status: &str, body: &str) -> String {
+        format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    #[tokio::test]
+    async fn a_refused_key_is_reported_as_an_auth_problem() {
+        let (base, _) = fake_server(|_| reply("401 Unauthorized", r#"{"error":"x"}"#)).await;
+        let client = build_client(Some("wrong")).unwrap();
+        assert_eq!(
+            api_mode(&client, &base).await,
+            Err(ModeError::Auth(reqwest::StatusCode::UNAUTHORIZED))
+        );
+        let (base, _) = fake_server(|_| reply("403 Forbidden", r#"{"error":"x"}"#)).await;
+        assert_eq!(
+            api_mode(&client, &base).await,
+            Err(ModeError::Auth(reqwest::StatusCode::FORBIDDEN))
+        );
+        let (base, _) = fake_server(|_| reply("500 Internal Server Error", "{}")).await;
+        assert!(matches!(
+            api_mode(&client, &base).await,
+            Err(ModeError::Other(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn the_api_key_never_follows_a_redirect() {
+        let (other, other_seen) = fake_server(|_| reply("200 OK", r#"{"mode":"lite"}"#)).await;
+        // The redirect target is only known at run time, so the API under
+        // test reads it from the request path it is given.
+        static TARGET: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        TARGET.set(other.clone()).unwrap();
+        let (api, _) = fake_server(|_| {
+            format!(
+                "HTTP/1.1 307 Temporary Redirect\r\nLocation: {}/api/stats\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                TARGET.get().unwrap()
+            )
+        })
+        .await;
+        let client = build_client(Some("secret-key")).unwrap();
+        let r = api_mode(&client, &api).await;
+        assert_eq!(
+            r,
+            Err(ModeError::Other("HTTP 307 Temporary Redirect".into()))
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(
+            other_seen.lock().unwrap().is_empty(),
+            "the key was sent to the redirect target"
+        );
     }
 }

@@ -40,3 +40,9 @@ services:
       context: ./dashboard
       dockerfile: Dockerfile
     pull_policy: build
+
+  collector:
+    build:
+      context: .
+      dockerfile: Dockerfile.lite
+    pull_policy: build

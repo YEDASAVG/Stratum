@@ -1,8 +1,8 @@
 # Releasing Stratum
 
 Pushing a version tag runs `.github/workflows/release.yml`, which publishes
-`ghcr.io/yedasavg/stratum` and `ghcr.io/yedasavg/stratum-dashboard` for
-linux/amd64 and linux/arm64.
+`ghcr.io/yedasavg/stratum`, `ghcr.io/yedasavg/stratum-dashboard` and
+`ghcr.io/yedasavg/stratum-lite` for linux/amd64 and linux/arm64.
 
 ## Checklist
 
@@ -19,17 +19,22 @@ linux/amd64 and linux/arm64.
 
 4. Watch the "Release images" run in the Actions tab. Its first job stops the
    release if the tag is not a version (`vX.Y.Z` or `vX.Y.Z-rc.N`), if the
-   tagged commit is not on `main`, or if CI did not pass for that commit on a
-   push to `main` (a green pull request run does not count). It waits up to
-   30 minutes for a CI run that is still going.
+   tagged commit is not on `main`, or if CI (`ci.yml`) and the Docker image
+   checks (`docker.yml`, which smoke tests the Lite image) did not pass for
+   that commit on `main` (a green pull request run does not count). It waits
+   up to 30 minutes for each run that is still going. `docker.yml` runs on a
+   push only when image files changed; for a commit that changed none (docs
+   only, for example), start "Docker images" by hand on `main` from the
+   Actions tab before tagging, or re-run "Release images" after it passed.
 5. Create the GitHub release from the tag, using the CHANGELOG section.
 
-## First release only: make the packages public
+## First release of a package only: make it public
 
 New GHCR packages on a personal account start **private**, so anonymous
 `docker compose pull` fails with `denied` and `setup.sh` falls back to
-building from source. After the first release run finishes, for **both**
-packages (`stratum` and `stratum-dashboard`):
+building from source. After the first release run that publishes a package,
+for **each** new package (`stratum`, `stratum-dashboard`, and from the first
+release with Stratum Lite also `stratum-lite`):
 
 1. Open the package from the profile's Packages tab, then Package settings.
 2. Change visibility to **Public**.
@@ -37,7 +42,8 @@ packages (`stratum` and `stratum-dashboard`):
    carry the `org.opencontainers.image.source` label, so this normally
    happens on its own; if not, use "Connect repository".
 4. Test from a machine that is not logged in to ghcr.io:
-   `docker pull ghcr.io/yedasavg/stratum:0.2.0`.
+   `docker pull ghcr.io/yedasavg/stratum:0.2.0` (and the same for
+   `stratum-dashboard` and `stratum-lite`).
 
 ## Which tags move
 
@@ -57,9 +63,10 @@ saved under a tag cannot be used by any other run. If `main` has no cache yet,
 the release compiles every Rust dependency from scratch; arm64 then takes the
 longest, and the job timeout (90 minutes) leaves room for that.
 
-The backend caches keep the compiled Rust dependencies (`mode=max`). The
-dashboard caches keep only the final image layers (`mode=min`), so all caches
-together stay under GitHub's 10 GB per repository. Runs on `main` queue
+The backend and Lite caches keep the compiled Rust dependencies (`mode=max`).
+The dashboard caches keep only the final image layers (`mode=min`), so all
+caches together stay under GitHub's 10 GB per repository. If they outgrow it,
+GitHub evicts the oldest caches first and the next build compiles more. Runs on `main` queue
 instead of cancelling each other, so a cache that is being saved is not cut
 off.
 
@@ -69,6 +76,22 @@ off.
   (`git push --delete origin vX.Y.Z && git tag -d vX.Y.Z`) and tag again.
 - Only the publish (merge) job failed: re-run just that job. The per-platform
   digests are kept for 7 days.
-- Dry run: start "Release images" by hand from the Actions tab. It builds both
-  images for both platforms and pushes nothing. Run on `main`, it also saves
+- Dry run: start "Release images" by hand from the Actions tab. It builds all
+  three images for both platforms and pushes nothing. Run on `main`, it also saves
   the build cache.
+
+## Stratum Lite image
+
+`stratum-lite` is built from `Dockerfile.lite` (static dashboard plus the
+`stratum` binary). The release passes the tagged commit as `STRATUM_GIT_REV`,
+so `docker run --rm ghcr.io/yedasavg/stratum-lite:X.Y.Z version` prints it.
+Pull requests already build it and smoke test it on amd64 (`docker.yml`):
+the container must answer `/health`, report the health status `healthy`
+within 45 s, run its main process as uid 10001, store a log and return it,
+and its unpacked size must stay under 200 MB (the target is under 160 MB).
+
+`setup.sh` settings for scripted installs (exported before running it, not
+read from `.env`): `STRATUM_SETUP=lite|full` picks the mode (without a
+terminal, setup keeps an existing install's mode, else picks Lite and says
+so), `LLM_PROVIDER`, `OLLAMA_MODE=bundled`, `GROQ_API_KEY`, `OLLAMA_MODEL`
+and `STRATUM_BUILD_FROM_SOURCE=1`.

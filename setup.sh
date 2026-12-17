@@ -39,7 +39,7 @@ ollama_host_check_url() {
 abort_eof() {
     echo ""
     echo -e "${RED}✗ Setup aborted: no input received (EOF).${NC}"
-    echo -e "  For non-interactive runs, export one of these before running ./setup.sh:"
+    echo -e "  For non-interactive runs, export STRATUM_SETUP=lite (or full) and one of these before running ./setup.sh:"
     echo -e "    LLM_PROVIDER=ollama                       (Ollama on this machine)"
     echo -e "    LLM_PROVIDER=ollama OLLAMA_MODE=bundled   (Ollama in a Docker container)"
     echo -e "    GROQ_API_KEY=gsk_...                      (Groq cloud)"
@@ -200,12 +200,105 @@ if ! docker compose version &> /dev/null; then
 fi
 echo -e "${GREEN}✓${NC} Docker Compose found"
 
+# ============================================
+# Lite or Full
+# ============================================
+# Lite: one container (docker-compose.lite.yml), recommended for home labs.
+# Full: ClickHouse, Qdrant and NATS (docker-compose.yml), for larger setups.
+# An existing install keeps its mode: a .env without COMPOSE_FILE is Full,
+# so an upgrade never switches silently (there is no data migration).
+LITE_COMPOSE_FILE="docker-compose.lite.yml"
+REQUESTED_SETUP=$(normalize_str "${STRATUM_SETUP:-}")
+case "$REQUESTED_SETUP" in
+    ""|lite|full) ;;
+    *)
+        echo -e "${RED}✗ Unsupported STRATUM_SETUP '${STRATUM_SETUP}'. Expected 'lite' or 'full'.${NC}"
+        exit 1
+        ;;
+esac
+
+# True when one of the colon-separated COMPOSE_FILE entries is the Lite file,
+# by base name, so ./docker-compose.lite.yml and absolute paths count too.
+compose_file_is_lite() {
+    local entry
+    local -a entries=()
+    IFS=":" read -r -a entries <<< "${1:-}"
+    for entry in "${entries[@]}"; do
+        entry=$(printf '%s' "$entry" | tr -d '[:space:]')
+        if [ "${entry##*/}" = "$LITE_COMPOSE_FILE" ]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+# True when this folder's Full stack has a ClickHouse container (running or stopped)
+full_stack_exists() {
+    docker compose -f docker-compose.yml ps -a --services 2> /dev/null | grep -qx clickhouse
+}
+
+if [ -f .env ]; then
+    if compose_file_is_lite "$(read_env_var "COMPOSE_FILE" .env)"; then
+        SETUP_MODE="lite"
+    else
+        SETUP_MODE="full"
+    fi
+    if [ -n "$REQUESTED_SETUP" ] && [ "$REQUESTED_SETUP" != "$SETUP_MODE" ]; then
+        echo -e "${RED}✗ STRATUM_SETUP=${REQUESTED_SETUP}, but this folder already runs Stratum ${SETUP_MODE} (see .env).${NC}"
+        echo -e "  Setup does not switch an existing install: logs are not moved between Lite and Full."
+        echo -e "  To start over in ${REQUESTED_SETUP} mode, stop the stack (docker compose down), move .env away"
+        echo -e "  and run ./setup.sh again."
+        exit 1
+    fi
+    echo -e "${GREEN}✓${NC} Existing install: Stratum ${SETUP_MODE}"
+elif [ -n "$REQUESTED_SETUP" ]; then
+    SETUP_MODE="$REQUESTED_SETUP"
+elif [ ! -t 0 ]; then
+    # No terminal to ask: keep a Full stack that is already here, otherwise Lite.
+    if full_stack_exists; then
+        SETUP_MODE="full"
+        echo -e "${GREEN}✓${NC} No terminal to ask: a Full stack (ClickHouse) already exists here, so using Stratum full"
+    else
+        SETUP_MODE="lite"
+        echo -e "${GREEN}✓${NC} No terminal to ask: using Stratum lite (set STRATUM_SETUP=full for the Full stack)"
+    fi
+else
+    DEFAULT_SETUP_CHOICE="1"
+    if full_stack_exists; then
+        # A Full stack from an earlier setup is here, only .env is missing
+        DEFAULT_SETUP_CHOICE="2"
+        echo ""
+        echo -e "${YELLOW}! A Full Stratum stack (ClickHouse) already exists in this folder, so Full is the default.${NC}"
+    fi
+    echo ""
+    echo -e "${YELLOW}${BOLD}Choose how to run Stratum:${NC}"
+    echo -e "   1) ${CYAN}Lite${NC}  one container, recommended for home labs (dashboard and API on port 3000)"
+    echo -e "   2) ${CYAN}Full${NC}  ClickHouse, Qdrant and NATS, for larger setups (dashboard on port 3001)"
+    echo ""
+    if ! read -r -p "   Select [1/2] (default: ${DEFAULT_SETUP_CHOICE}): " SETUP_CHOICE; then
+        abort_eof
+    fi
+    SETUP_CHOICE=$(normalize_str "$SETUP_CHOICE")
+    SETUP_CHOICE="${SETUP_CHOICE:-$DEFAULT_SETUP_CHOICE}"
+    case "$SETUP_CHOICE" in
+        "1"|"lite") SETUP_MODE="lite" ;;
+        "2"|"full") SETUP_MODE="full" ;;
+        *)
+            echo -e "${RED}✗ Invalid choice. Please enter 1 or 2.${NC}"
+            exit 1
+            ;;
+    esac
+fi
+
 # Check/Create .env file (stage in a temp file and move into place only after validation)
 if [ ! -f .env ]; then
     echo ""
     echo -e "${YELLOW}Creating .env file from template...${NC}"
     TMP_ENV=$(mktemp .env.tmp.XXXXXX)
     cp .env.example "$TMP_ENV"
+    if [ "$SETUP_MODE" = "lite" ]; then
+        set_env_var "COMPOSE_FILE" "$LITE_COMPOSE_FILE" "$TMP_ENV"
+    fi
 
     # Determine LLM provider (use exported env vars for non-interactive runs)
     ENV_PROVIDER=$(normalize_str "${LLM_PROVIDER:-}")
@@ -358,7 +451,11 @@ case "$ACTIVE_PROVIDER" in
             fi
             if command -v nvidia-smi > /dev/null 2>&1; then
                 echo -e "  NVIDIA GPU found. To let Ollama use it, add this line to .env and run ./setup.sh again:"
-                echo -e "    COMPOSE_FILE=docker-compose.yml:docker-compose.gpu.yml"
+                if [ "$SETUP_MODE" = "lite" ]; then
+                    echo -e "    COMPOSE_FILE=${LITE_COMPOSE_FILE}:docker-compose.gpu.yml"
+                else
+                    echo -e "    COMPOSE_FILE=docker-compose.yml:docker-compose.gpu.yml"
+                fi
                 echo -e "  (needs the NVIDIA Container Toolkit; see docker-compose.gpu.yml)"
             fi
         else
@@ -414,7 +511,19 @@ export LLM_PROVIDER="$ACTIVE_PROVIDER"
 build_from_source() {
     # Compose only loads docker-compose.override.yml by itself when no -f is
     # given, so pass it along explicitly if there is one.
-    local files=(-f docker-compose.yml -f docker-compose.build.yml)
+    local files=()
+    if [ "$SETUP_MODE" = "lite" ]; then
+        # Keep extra files from COMPOSE_FILE (socket proxy, GPU), then build
+        local entry
+        local IFS=":"
+        for entry in $ACTIVE_COMPOSE_FILE; do
+            [ -n "$entry" ] && files+=(-f "$entry")
+        done
+        unset IFS
+        files+=(-f docker-compose.lite.build.yml)
+    else
+        files=(-f docker-compose.yml -f docker-compose.build.yml)
+    fi
     if [ -f docker-compose.override.yml ]; then
         files+=(-f docker-compose.override.yml)
     fi
@@ -426,8 +535,41 @@ build_from_source() {
     docker compose "${files[@]}" up -d
 }
 
+# Full needs the Full Compose file. If COMPOSE_FILE (from .env or the shell)
+# names something else, stop here instead of pulling the wrong services or
+# building from source.
+if [ "$SETUP_MODE" = "full" ]; then
+    if ! FULL_SERVICES=$(docker compose config --services 2> /dev/null); then
+        echo -e "${RED}✗ docker compose config failed for this folder. Run it yourself to see why:${NC}"
+        echo -e "    docker compose config --services"
+        exit 1
+    fi
+    if ! printf '%s\n' "$FULL_SERVICES" | grep -qx api; then
+        echo -e "${RED}✗ This is a Full install, but the Compose setup here has no 'api' service.${NC}"
+        echo -e "  COMPOSE_FILE is '${COMPOSE_FILE:-$(read_env_var "COMPOSE_FILE" .env)}'. Full needs docker-compose.yml"
+        echo -e "  (plus optional overrides such as docker-compose.gpu.yml). Fix COMPOSE_FILE in .env"
+        echo -e "  (or unset it in your shell) and run ./setup.sh again."
+        exit 1
+    fi
+fi
+
 STRATUM_IMAGE_TAG="${STRATUM_VERSION:-$(read_env_var "STRATUM_VERSION" .env)}"
 STRATUM_IMAGE_TAG="${STRATUM_IMAGE_TAG:-latest}"
+
+if [ "$SETUP_MODE" = "lite" ]; then
+    # Compose reads COMPOSE_FILE from .env; a value exported in the shell
+    # would win, so set it from .env explicitly.
+    ACTIVE_COMPOSE_FILE="$(read_env_var "COMPOSE_FILE" .env)"
+    ACTIVE_COMPOSE_FILE="${ACTIVE_COMPOSE_FILE:-$LITE_COMPOSE_FILE}"
+    export COMPOSE_FILE="$ACTIVE_COMPOSE_FILE"
+    STRATUM_SERVICES=(stratum)
+    DASHBOARD_URL="http://localhost:3000"
+    LOGS_SERVICE="stratum"
+else
+    STRATUM_SERVICES=(api worker anomaly dashboard)
+    DASHBOARD_URL="http://localhost:3001"
+    LOGS_SERVICE="api"
+fi
 
 echo ""
 if [ "${STRATUM_BUILD_FROM_SOURCE:-0}" = "1" ]; then
@@ -439,20 +581,22 @@ else
     # Hub problem is not mistaken for a missing Stratum release.
     echo -e "${YELLOW}Downloading prebuilt images (version: ${STRATUM_IMAGE_TAG})...${NC}"
     echo ""
-    if docker compose pull api worker anomaly dashboard; then
+    if docker compose pull "${STRATUM_SERVICES[@]}"; then
         STRATUM_PULLED=1
     else
         STRATUM_PULLED=0
     fi
 
-    echo ""
-    echo -e "${YELLOW}Downloading infrastructure images (NATS, ClickHouse, Qdrant)...${NC}"
-    echo ""
-    if ! docker compose pull nats clickhouse qdrant; then
+    if [ "$SETUP_MODE" = "full" ]; then
         echo ""
-        echo -e "${YELLOW}! Could not download the infrastructure images from Docker Hub.${NC}"
-        echo -e "  This is usually a Docker Hub rate limit or a network problem, not a Stratum issue."
-        echo -e "  Continuing: images already on this machine are used, and starting will retry the download."
+        echo -e "${YELLOW}Downloading infrastructure images (NATS, ClickHouse, Qdrant)...${NC}"
+        echo ""
+        if ! docker compose pull nats clickhouse qdrant; then
+            echo ""
+            echo -e "${YELLOW}! Could not download the infrastructure images from Docker Hub.${NC}"
+            echo -e "  This is usually a Docker Hub rate limit or a network problem, not a Stratum issue."
+            echo -e "  Continuing: images already on this machine are used, and starting will retry the download."
+        fi
     fi
 
     if [ "$STRATUM_PULLED" = "1" ]; then
@@ -487,7 +631,7 @@ done
 echo ""
 
 if [ $ATTEMPTS -eq $MAX_ATTEMPTS ]; then
-    echo -e "${RED}✗ API failed to start. Check logs with: docker compose logs api${NC}"
+    echo -e "${RED}✗ API failed to start. Check logs with: docker compose logs ${LOGS_SERVICE}${NC}"
     exit 1
 fi
 
@@ -500,14 +644,17 @@ echo -e "${GREEN}${BOLD}╔═════════════════�
 echo -e "${GREEN}${BOLD}║                 🚀 Stratum is Ready!                      ║${NC}"
 echo -e "${GREEN}${BOLD}╚═══════════════════════════════════════════════════════════╝${NC}"
 echo ""
-echo -e "  ${CYAN}Dashboard:${NC}  http://localhost:3001"
+echo -e "  ${CYAN}Dashboard:${NC}  ${DASHBOARD_URL}"
 echo -e "  ${CYAN}API:${NC}        http://localhost:3000"
 echo -e "  ${CYAN}Health:${NC}     http://localhost:3000/health"
 echo ""
 echo -e "${YELLOW}Commands:${NC}"
 echo -e "  docker compose logs -f        # View logs"
 echo -e "  docker compose down            # Stop all services"
-if [ -n "$BUNDLED_OLLAMA" ]; then
+if [ "$SETUP_MODE" = "lite" ]; then
+    echo -e "  Logs of the other containers on this machine are collected automatically."
+    echo -e "  Label a container stratum.ignore=true to skip it."
+elif [ -n "$BUNDLED_OLLAMA" ]; then
     echo -e "  docker compose --profile ollama --profile demo up -d  # Start with log simulator"
 else
     echo -e "  docker compose --profile demo up -d  # Start with log simulator"
@@ -516,7 +663,7 @@ echo ""
 
 # Try to open browser
 if [[ "$OSTYPE" == "darwin"* ]]; then
-    open http://localhost:3001 2>/dev/null || true
+    open "$DASHBOARD_URL" 2>/dev/null || true
 elif command -v xdg-open &> /dev/null; then
-    xdg-open http://localhost:3001 2>/dev/null || true
+    xdg-open "$DASHBOARD_URL" 2>/dev/null || true
 fi

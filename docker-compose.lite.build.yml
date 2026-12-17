@@ -1,0 +1,14 @@
+# Build the Stratum Lite image from source instead of pulling it from GHCR.
+#
+#   docker compose -f docker-compose.lite.yml -f docker-compose.lite.build.yml up -d --build
+#
+# The built image gets the same name and tag as the published one, so a plain
+# `docker compose up -d` afterwards keeps using your build until you run
+# `docker compose pull`.
+
+services:
+  stratum:
+    build:
+      context: .
+      dockerfile: Dockerfile.lite
+    pull_policy: build

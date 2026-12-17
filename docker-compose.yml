@@ -1,6 +1,8 @@
 # Stratum full stack (Docker Compose)
 # Run: docker compose up -d
 #
+# For a single-container setup (home labs), see docker-compose.lite.yml.
+#
 # Stratum's own services use prebuilt images from GHCR (linux/amd64 and
 # linux/arm64). Set STRATUM_VERSION in .env to pin a release, e.g. 0.2.0.
 # To build the images from source instead:
@@ -25,6 +27,10 @@ services:
       interval: 5s
       timeout: 3s
       retries: 5
+    labels:
+      # The Docker collector never reads Stratum's own services (ClickHouse
+      # logs every insert, which would loop).
+      - "stratum.ignore=true"
 
   # Log Storage (ClickHouse)
   clickhouse:
@@ -43,6 +49,10 @@ services:
       interval: 5s
       timeout: 3s
       retries: 5
+    labels:
+      # The Docker collector never reads Stratum's own services (ClickHouse
+      # logs every insert, which would loop).
+      - "stratum.ignore=true"
 
   # Vector Database (Qdrant)
   qdrant:
@@ -57,6 +67,10 @@ services:
       interval: 5s
       timeout: 3s
       retries: 5
+    labels:
+      # The Docker collector never reads Stratum's own services (ClickHouse
+      # logs every insert, which would loop).
+      - "stratum.ignore=true"
 
   # Bundled local LLM (optional). Only starts with the "ollama" profile:
   #   COMPOSE_PROFILES=ollama in .env (setup.sh option 2 writes it), or
@@ -83,6 +97,8 @@ services:
       timeout: 5s
       retries: 10
       start_period: 10s
+    labels:
+      - "stratum.ignore=true"
     restart: unless-stopped
 
   # ============================================
@@ -141,6 +157,9 @@ services:
       interval: 10s
       timeout: 5s
       retries: 5
+    labels:
+      # Not read by the Docker log collector (profile "collector").
+      - "stratum.ignore=true"
     restart: unless-stopped
 
   # Background Worker
@@ -151,10 +170,26 @@ services:
       - NATS_URL=nats:4222
       - QDRANT_URL=http://qdrant:6334
       - CLICKHOUSE_URL=http://clickhouse:8123
+      # Unset keeps every log (as before); a number of days deletes older
+      # logs and vectors once an hour.
+      - STRATUM_RETENTION_DAYS=${STRATUM_RETENTION_DAYS:-}
+      # true stores one vector per message pattern instead of one per log.
+      - STRATUM_EMBED_DEDUP=${STRATUM_EMBED_DEDUP:-}
+      - STRATUM_QUEUE_CAPACITY=${STRATUM_QUEUE_CAPACITY:-}
     command: ["./logai-worker"]
     depends_on:
       api:
         condition: service_healthy
+    # Healthy once a NATS connection subscribes to logs.ingest. NATS drops
+    # messages nobody subscribes to, so the collector waits for this.
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS 'http://nats:8222/connz?subs=1' | grep -q logs.ingest"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 60s
+    labels:
+      - "stratum.ignore=true"
     restart: unless-stopped
     # Shutdown drains NATS (2 s), stores the queued logs (up to 10 s) and
     # finishes embedding (up to 5 s): about 18 s worst case, more than
@@ -168,7 +203,16 @@ services:
       - RUST_LOG=info
       - CLICKHOUSE_URL=http://clickhouse:8123
       - ANOMALY_CONFIG=${ANOMALY_CONFIG:-config/anomaly-rules.toml}
+      # Notifiers. Each one replaces the [[notifiers]] of its type in the
+      # rules file.
       - SLACK_WEBHOOK_URL=${SLACK_WEBHOOK_URL:-}
+      - STRATUM_NTFY_URL=${STRATUM_NTFY_URL:-}
+      - STRATUM_NTFY_TOKEN=${STRATUM_NTFY_TOKEN:-}
+      - STRATUM_DISCORD_WEBHOOK_URL=${STRATUM_DISCORD_WEBHOOK_URL:-}
+      - STRATUM_GOTIFY_URL=${STRATUM_GOTIFY_URL:-}
+      - STRATUM_GOTIFY_TOKEN=${STRATUM_GOTIFY_TOKEN:-}
+      - STRATUM_WEBHOOK_URL=${STRATUM_WEBHOOK_URL:-}
+      - STRATUM_WEBHOOK_AUTH_HEADER=${STRATUM_WEBHOOK_AUTH_HEADER:-}
     volumes:
       - ./config:/app/config:ro
     command: ["./anomaly-runner"]
@@ -177,6 +221,8 @@ services:
         condition: service_healthy
       worker:
         condition: service_started
+    labels:
+      - "stratum.ignore=true"
     restart: unless-stopped
 
   # Log Simulator (generates sample logs)
@@ -211,6 +257,52 @@ services:
     depends_on:
       api:
         condition: service_healthy
+    labels:
+      - "stratum.ignore=true"
+    restart: unless-stopped
+
+  # Docker log collector (optional). Reads the logs of the containers on this
+  # host and sends them to the API, from the Stratum Lite image. Only starts
+  # with the "collector" profile:
+  #   COMPOSE_PROFILES=collector in .env, or docker compose --profile collector up -d
+  # Containers labeled stratum.ignore=true are skipped. Set
+  # STRATUM_COLLECT_MODE=labeled to read only containers labeled
+  # stratum.collect=true.
+  collector:
+    image: ghcr.io/yedasavg/stratum-lite:${STRATUM_VERSION:-latest}
+    profiles:
+      - collector
+    command: ["collect"]
+    environment:
+      - STRATUM_API_URL=http://api:3000
+      - LOGAI_API_KEY=${LOGAI_API_KEY:-}
+      - STRATUM_COLLECT_MODE=${STRATUM_COLLECT_MODE:-}
+      - STRATUM_COLLECT_BACKFILL=${STRATUM_COLLECT_BACKFILL:-}
+      - STRATUM_COLLECT_RATE=${STRATUM_COLLECT_RATE:-}
+      - STRATUM_COLLECT_BURST=${STRATUM_COLLECT_BURST:-}
+      - RUST_LOG=${RUST_LOG:-info}
+    volumes:
+      # collector-state.json: where each container's log was read up to.
+      - collector_data:/data
+      # The collector only sends GET requests, but ":ro" does not limit the
+      # Docker API. See docker-compose.lite-proxy.yml for a socket proxy.
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    labels:
+      - "stratum.ignore=true"
+    depends_on:
+      # NATS drops logs nobody subscribes to. The API answers 503 until the
+      # worker's heartbeat says it listens (the collector retries and keeps
+      # its place); waiting for a healthy worker avoids those retries on a
+      # normal start. After a host reboot Docker ignores depends_on, and
+      # the 503s are what keep logs from being lost.
+      worker:
+        condition: service_healthy
+    # The image's health check probes the Lite web server, which the
+    # collector does not run.
+    healthcheck:
+      disable: true
+    # Shutdown hands over the last lines and saves the checkpoints.
+    stop_grace_period: 30s
     restart: unless-stopped
 
 volumes:
@@ -218,4 +310,5 @@ volumes:
   clickhouse_data:
   qdrant_data:
   ollama_data:
+  collector_data:
     

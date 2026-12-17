@@ -17,6 +17,8 @@ services:
       interval: 5s
       timeout: 3s
       retries: 5
+    labels:
+      - "stratum.ignore=true"
 
   # Log Storage
   clickhouse:
@@ -35,6 +37,8 @@ services:
       interval: 5s
       timeout: 3s
       retries: 5
+    labels:
+      - "stratum.ignore=true"
 
   # Vector Database
   qdrant:
@@ -49,6 +53,8 @@ services:
       interval: 5s
       timeout: 3s
       retries: 5
+    labels:
+      - "stratum.ignore=true"
 
 volumes:
   nats_data:
