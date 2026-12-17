@@ -5,7 +5,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-Planned as v0.3.0: Stratum Lite, a one-container edition for home labs, plus a built-in Docker log collector and phone alerts for both editions.
+## [0.3.0] - 2026-12-17
+
+Stratum Lite: a one-container edition for home labs, plus a built-in Docker log collector and phone alerts for both editions.
 
 ### Upgrading from 0.2
 - Full installs stay Full. `./setup.sh` keeps the mode of an existing install and stops with an explanation if `STRATUM_SETUP` asks for the other one. Upgrade with `git pull && docker compose pull && docker compose up -d`; ClickHouse and Qdrant data from 0.2.0 stays readable.
@@ -127,6 +129,7 @@ First tagged release. It covers everything built since February 2026, plus a mai
 - The test suite passes on a fresh clone ([#5](https://github.com/YEDASAVG/Stratum/pull/5)).
 - The `logai` database is created on first run, and the default Groq model is no longer a retired one ([#3](https://github.com/YEDASAVG/Stratum/pull/3)).
 
-[Unreleased]: https://github.com/YEDASAVG/Stratum/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/YEDASAVG/Stratum/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/YEDASAVG/Stratum/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/YEDASAVG/Stratum/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/YEDASAVG/Stratum/releases/tag/v0.1.0
